@@ -1,0 +1,201 @@
+# 开发文档
+
+面向想读懂、修改或适配这个项目的人。日常使用看 [README](../README.md) 就够了。
+
+- [架构一览](#架构一览)
+- [守护是怎么工作的](#守护是怎么工作的)
+- [CDP 客户端](#cdp-客户端)
+- [脚本与系统改动](#脚本与系统改动)
+- [几个硬约定](#几个硬约定)
+- [测试](#测试)
+- [Tappo 更新后的适配流程](#tappo-更新后的适配流程)
+- [踩过的坑](#踩过的坑)
+
+## 架构一览
+
+```text
+  登录 Windows ──▶ 计划任务 WuwaTappoAutoChest ──▶ pythonw tappo_autochest.py（守护）
+                                                        │
+  tappo.py（CLI，双击的 .bat 也调用它）                  │ Chrome DevTools 协议
+    ├─ install / uninstall  ──▶ 注册表值 + 计划任务       │ ws://127.0.0.1:9223
+    ├─ start / stop / restart ─▶ scripts\daemon.ps1     ▼
+    ├─ status / log / stats / config             WuwaTappo（Tauri + WebView2）
+    └─ update ──▶ scripts\apply_update*.ps1       宠物页面 http://tauri.localhost/#/
+```
+
+| 文件 | 职责 |
+|---|---|
+| `tappo_autochest.py` | 守护本体。排程、开箱、攒字元、失败处理、单实例锁、看门狗。**只做和桌宠页面有关的事**，不碰注册表和计划任务 |
+| `cdp.py` | DevTools 协议客户端：找一个可用的回环地址、从调试端口上的多个页面里挑出宠物页、收发命令。自带一个标准库 WebSocket 实现 |
+| `tappo.py` | 命令行入口。读系统现状（只读）、写/删兼容性标志（它唯一自己写注册表的地方）、调用 `scripts/` |
+| `scripts/common.ps1` | 找 `pythonw.exe`、找 `WuwaTappo.exe`、找/停本目录的守护 |
+| `scripts/daemon.ps1` | 计划任务的注册/删除、守护的启停。守护能通过任务启动就通过任务（这样任务计划的"失败自动重启"才管得到它） |
+| `scripts/start_tappo.ps1` | 带调试端口启动 Tappo。先检查兼容性标志，没有就拒绝（否则会弹 UAC 且带不上端口） |
+| `scripts/apply_update*.ps1` | 官方更新卡住时的修复，分非提权和提权两段 |
+| `tools/scan_bundle.py` | Tappo 更新后核对前端依赖（只读） |
+
+## 守护是怎么工作的
+
+### 启动
+
+1. 拿单实例锁（命名互斥体 `Local\WuwaTappoAutoChest`）。拿不到就写一行日志退出，退出码 0——
+   计划任务不会把它当失败去重启。看门狗拉起的替代进程带 `--takeover`，会多等一会儿接手旧进程放掉的锁。
+2. 读 `config.json`。有任何不合法或不认识的项就退出，退出码 2，一项常量都不改。
+3. 载入 `tappo_watch_state.json` 里左右两侧上次开箱的时刻，作为排程基线。
+4. 起一个看门狗线程，然后进主循环。
+
+### 主循环
+
+```text
+连接 (connect_with_retry)
+ ├─ 连得上 ──────────────────────────────▶ 内层循环
+ ├─ 应用不在 ┬ 更新安装器在跑 ──▶ 让路，30 秒后再试
+ │           ├ 用户关掉的 ────▶ 不拉起；连续 3 轮确认后守护退出
+ │           └ 其他 ──────────▶ 用 start_tappo.ps1 拉起
+ └─ 应用在但端口不通 ─▶ 接管：结束进程 → 重新拉起（10 分钟最多一次）；是管理员权限实例则只提示
+
+内层循环 (cycle)，每一轮：
+ 读页面状态 ─▶ 掉登录处理 ─▶ 该盯箱了吗？ ─┬─ 是：找按钮 → 开箱 → 核对 → 记录时刻
+                                          └─ 否：字元不足就攒一小批
+ 睡眠：盯箱期固定 15 秒一轮；静默期睡到最近的盯箱起点，但最多 30 秒醒一次做基础巡检
+ 连接断了 → 回到"连接"
+```
+
+### 页面里依赖的东西
+
+守护把 JS 求值发到宠物页面（根路由 `http://tauri.localhost/#/`），依赖前端里的这些名字：
+
+| 用途 | 依赖 |
+|---|---|
+| 状态 | Vue 应用的 Pinia：`#app.__vue_app__._context.config.globalProperties.$pinia` → store `GlobalState`；字段 `userInfo`、`userInfo.total_click_count`、`userInfo.total_click_consume`、`localClickCount`、`userInfo.left_treasure_chest`、`userInfo.right_treasure_chest` |
+| 宝箱按钮 | `.reward-anchor--left button.reward-btn`、`.reward-anchor--right button.reward-btn`（未就绪时渲染的是倒计时圈，没有这个按钮） |
+| 攒字元 | store 的方法 `incrementLocalClickCount()` |
+
+- 字元余额 = `total_click_count − total_click_consume`，和界面显示一致；有效余额再叠加尚未入账的 `localClickCount`。
+- `left/right_treasure_chest` 只用来判断"刚才是不是开了"（值变了），**不能**当"下次就绪时间"用：实测它不随每次开箱刷新。
+  可再开时间一律按"本地上次开箱时刻 + 30 分钟"估算。
+- 开箱动作是 `button.click()`，走的是页面自己的处理链（登录校验 → 后端接口 → 扣字元 → 奖励弹窗）。
+
+### 开箱与失败处理
+
+`open_one()` 点击后最多等 12 秒核对（余额减了，或该侧就绪时间戳变了），没记录就再点，最多 3 次。返回四种结果：
+
+| reason | 含义 | 处理 |
+|---|---|---|
+| `ok` | 开成了 | 记录时刻、存盘、清掉该侧退避 |
+| `logout` | 点完登录态没了（令牌过期或页面重载） | 不退避。重新登录后下一轮就恢复，残留退避和入账监督一并清空 |
+| `error` | 调试连接本身异常 | 不退避，重连后再试 |
+| `noop` | 页面正常、登录正常，点了没开（实际只有网络超时） | 阶梯退避 60 → 180 → 600 秒；该侧 30 分钟没再失败就回到第一级 |
+
+"掉登录"要连续 3 轮（约 45 秒）读不到登录态才判定，避免页面启动初期误报。
+
+### 攒字元
+
+有效余额低于 `FARM_TOP_UP_TO` 时开始，攒到该值停。节奏是每 0.7~1.4 秒攒 2~6 次（平均约 3.8 次/秒），
+模拟手速点击。两层保险：单日上限 `FARM_MAX_PER_DAY`；入账监督——攒了 `FARM_STALL_LIMIT_CLICKS` 次
+而服务端总数一直没涨，就判定停滞并停止，总数恢复增长时自动解除。
+
+盯箱期的攒字元时长由 `farm_budget()` 限制，保证"每 15 秒查一次按钮"的节奏不被挤占。
+
+### 其他行为
+
+- **关掉桌宠后跟随退出**（`follow_pet_exit`，默认开）：判断在 `connect_with_retry()` 里，必须排在拉起之前。
+- **看门狗**：主循环每轮更新心跳；超过 `MAX_LOOP_SEC`（15 分钟）没更新，看门狗把线程栈写到 `tappo_hang_dump.log`，
+  放掉单实例锁，拉起带 `--takeover` 的替代进程，然后以 0 退出（拉起失败才以 3 退出，让计划任务按失败重启）。
+
+## CDP 客户端
+
+`cdp.py` 不依赖任何第三方包，因为守护由计划任务用 `pythonw` 在后台拉起，第三方包装没装、装在哪个 Python 里
+都是看不见的失败点。实际用到的协议子集很小，所以自己实现了一个约 150 行的 `_WebSocket`：
+
+- 只有客户端到服务端的文本帧 + 随机掩码；接收方向处理 7/16/64 位长度、分片重组、自动回应 ping、Closing 握手。
+- **没有后台线程**：只在 `recv()` 被调用时读 socket、回应 ping。Chromium 的 DevTools 服务端不发 ping，
+  守护每 15~30 秒必有一次读取，所以够用（和 websocket-client 的行为一致）。
+- 每一步都带超时，不会无限阻塞。超时后连接不作废：已经收到的半帧留在缓冲里，下次继续解析。
+- 连接一旦不可用（对端关闭、收到关闭帧、解析不了的帧）就关掉 socket 再抛 `ConnectionClosed`，不留给垃圾回收。
+- 握手不带 `Origin` 头：新版 Chromium 的 DevTools 端口拒绝带 Origin 的握手。
+
+调试端口上同时挂着多个页面（about / oss-notice / toast / update / login / panel，更新时还有 installer），
+`find_pet_ws()` 只认根路由，永远排除安装器页；认不出根路由时退回"最后一个非安装器页"。
+
+## 脚本与系统改动
+
+本工具对系统的改动只有两处，都在 README 的[表格](../README.md#它对系统做了什么)里。按文件划分：
+
+| 文件 | 写操作 |
+|---|---|
+| `tappo.py` | `install`：写 `HKCU\…\AppCompatFlags\Layers` 下 `WuwaTappo.exe` 的值；`uninstall`：删它。`config set/unset`：写本目录的 `config.json` |
+| `scripts/daemon.ps1` | `register`：注册/改写计划任务；`remove`：删除计划任务；各动作都会结束本目录启动的守护进程 |
+| `scripts/start_tappo.ps1` | 启动 WuwaTappo 进程（并在自己的进程环境里设一个环境变量） |
+| `scripts/apply_update.ps1` 及 `_elevated` | 结束守护、WuwaTappo、更新安装器进程；运行已下载的官方安装包；写本目录的 `tappo_update.log` |
+| `tappo_autochest.py` | 只写本目录的日志和状态文件；会启动/结束 WuwaTappo 和卡死的旧安装器 |
+| `scripts/common.ps1`、`tools/scan_bundle.py`、`tests/*` | 无（`tests/test_scripts.py` 只写临时任务名、临时注册表键和临时目录，结束时清理） |
+
+想自己核对一遍，在仓库里搜这些词就够了：`winreg`、`SetValueEx`、`DeleteValue`、`Register-ScheduledTask`、
+`Unregister-ScheduledTask`、`Start-ScheduledTask`、`Stop-ScheduledTask`、`Stop-Process`、`taskkill`、`Start-Process`、`set_compat_flag`。
+
+## 几个硬约定
+
+1. **`.bat` / `.ps1` 必须是纯 ASCII**。cmd 和 Windows PowerShell 5.1 都把无 BOM 的脚本按系统 ANSI 代码页
+   （中文系统是 GBK）解析，含中文的 UTF-8 脚本会乱码中断或报"缺少右大括号"后静默失败。
+   所以脚本里的提示文字一律用英文，中文说明写在 README 里。Python 文件没有这个限制。
+2. **零第三方依赖**。不引入需要 `pip install` 的包，守护和测试都只用标准库
+   （`tests/test_cdp.py` 的对照测试是例外：机器上有 `websockets` 才跑，没有就跳过）。
+3. **不模拟键盘鼠标**。所有操作都通过调试协议在页面内完成，不占前台、不影响用户正在做的事。
+4. **守护的子进程一律加 `CREATE_NO_WINDOW`**。守护跑在 `pythonw` 下没有控制台，否则每调一次
+   `tasklist` / `powershell` 都会闪一个黑窗。同理，解析 `tasklist` 的输出按字节比较，不依赖编码。
+5. **PowerShell 变量名不区分大小写**。脚本的参数名不要和局部变量撞名——`$action` 会覆盖 `-Action` 参数，
+   一赋值就触发参数校验失败（这个坑真踩过，`scripts/daemon.ps1` 里因此用的是 `$taskAction`）。
+6. **路径一律按脚本自身位置推导**，不写死任何机器相关的路径。
+7. **对系统的改动只限上面那两处**。要新增任何系统级改动，先更新 README 的清单，再动代码。
+8. **改了守护的失败/退避/排程逻辑，先跑 `python tests/test_failure_policy.py`**；重启守护用
+   `python tappo.py restart`，不要直接起 `pythonw`。
+
+## 测试
+
+```text
+python tests/run_all.py
+```
+
+| 文件 | 测什么 | 怎么做到不碰真实环境 |
+|---|---|---|
+| `test_cdp.py` | 帧编解码向量、握手请求格式、超时后连接不作废、半帧不错位、分片重组、回应 ping、Closing 握手、从多个页面里选宠物页 | 用假 socket 按脚本吐字节，不走网络。对照测试在回环地址上临时起一个服务端 |
+| `test_failure_policy.py` | 守护对各类失败的处理、配置校验、单实例锁（含跨进程、持锁进程被杀）、拉起失败的日志、跟随退出的判断顺序 | `FakeCDP` 按表达式分派；日志和状态文件指向临时目录；锁用测试专用的名字 |
+| `test_scripts.py` | 真的走一遍：计划任务注册/启动/停止/重启/删除、兼容性标志写/删、`config` 命令、`.bat` 分发器 | **临时任务名**、**临时注册表键**、**临时目录**。目录里的"守护"是真实源码，只是入口换成睡眠。结束时清理，并核对真实的任务和标志前后完全一致 |
+
+`test_scripts.py` 需要装了 WuwaTappo 才会跑安装/卸载那几项；没装会跳过它们。它不会在测试里拉起 Tappo。
+
+想手动连一次真实页面看客户端是否正常：`python tests/test_cdp.py --live`（只读探测，会打印延迟）。
+
+## Tappo 更新后的适配流程
+
+1. 等官方更新装完（卡住就用 `python tappo.py update`）。
+2. `python tools/scan_bundle.py`：它会拉取新版页面引用的全部 JS，核对上表里守护依赖的 8 个名字是否还在，
+   并统计反自动化检测相关的关键字。只读，不改任何东西；给了目录参数会把 JS 存下来（放进 `dev/`，不入库）。
+3. `python tappo.py status` 和 `python tappo.py log -n 50`，确认在正常开箱。
+
+结论是"8/8 都在"就结束了。缺了依赖的话：
+
+4. 在存下来的 JS 里找新的选择器 / 字段名 / 方法名。
+5. 改 `tappo_autochest.py` 里的 `STATE_JS`、`BUTTONS_JS`、`INCR_JS_TMPL` 和点击用的选择器；
+   同步更新 `tools/scan_bundle.py` 里的 `DEPS` 和它内嵌 JS 里的两份清单。
+6. 补一条回归用例到 `tests/test_failure_policy.py`，跑 `python tests/run_all.py`。
+7. 提交并在 CHANGELOG 里记一笔"适配 x.y.z"。
+
+## 踩过的坑
+
+都写在对应代码的注释里，这里列个索引，省得再踩一遍：
+
+- **调试端口可能绑在 IPv6 回环上**：`localhost` 某天解析成 `::1` 之后只监听 `[::1]`。`cdp.py` 两个协议族都探测。
+- **新版 Chromium 拒绝带 `Origin` 的 WebSocket 握手**（403）。客户端不发 `Origin`。
+- **端口上挂着更新安装器的页面**：Tappo 拉起安装器时把调试端口的环境变量传了下去，应用退出后端口上是安装器页。
+  把它当宠物页会误报"掉登录"。`is_installer_page()` 永远排除它。
+- **安装器没提权装不上**：Tappo 被我们以普通权限运行，它拉起的安装器也写不了 Program Files
+  （`INSTALL_FILE_REPLACE_FAILED`），窗口上却显示成"文件被占用"。提权装又会拉起一个管理员权限的 Tappo。
+  `update` 命令一次处理完。
+- **提权进程在普通权限的观察者眼里路径和命令行是空的**，只有创建时间读得到。判断"安装器是否在跑"用创建时间。
+- **`tasklist` 在中文系统输出 GBK**，进程若带着 `PYTHONUTF8=1`（比如从 Git Bash 链式启动）按文本解码会崩，
+  结果是误判"应用未在运行"。所以按字节比较。
+- **页面的 `*_treasure_chest` 字段不随开箱刷新**，当"下次就绪时间"用会打印出几个小时前的旧值。
+- **Windows 上 `seek(-N, SEEK_END)` 对小于 N 字节的文件直接报错**，读文件尾部要先取大小再定位。
+- **`ForEach-Object { }` 里给外层变量赋值只改到局部副本**，要改外层就用 `foreach` 语句。

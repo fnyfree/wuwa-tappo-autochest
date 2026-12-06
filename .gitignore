@@ -1,0 +1,22 @@
+# 运行时产物：日志、开箱基线、个人配置（都不该入库）
+*.log
+*.log.*
+tappo_watch_state.json
+config.json
+
+# Python
+__pycache__/
+*.pyc
+*.tmp
+
+# dev/ 留给本地调试草稿用（探测脚本、截图等），不随仓库发布
+/dev/
+
+# 从官方应用里导出的前端文件属于库洛的版权内容，绝不入库
+/bundle*/
+/tests/_dbg*
+
+# 编辑器 / 工具
+/.vscode/
+/.idea/
+/.zcode/

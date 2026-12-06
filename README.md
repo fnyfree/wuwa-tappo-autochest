@@ -1,0 +1,353 @@
+# 鸣潮 Tappo 自动开宝箱（WuwaTappo AutoChest）
+
+不在电脑前，也能让 [WuwaTappo](#环境要求) 桌宠的宝箱一到冷却就自动开启；字元不够时自动补上。
+装好之后不用管：开机登录即运行，实测稳定 **96 箱/天**（左右各 48 箱，即 30 分钟冷却一格不落）。
+
+> **非官方的粉丝工具，与库洛游戏没有任何关系。** 它会调用桌宠页面里的计数接口来攒字元，
+> 这不是官方认可的获取方式——使用前请读一遍 [风险与免责声明](#风险与免责声明)。
+> 只想要"自动开箱、字元靠自己打字"的话，一条命令就能关掉攒字元。
+
+- 零第三方依赖：只需要 Windows + Python，不用 `pip install` 任何东西
+- 对系统的改动只有两处（一条注册表值、一个计划任务），`uninstall` 全部还原，[明细在此](#它对系统做了什么)
+- 不模拟键盘鼠标，不改游戏客户端，不读游戏文件，不向任何服务器发送数据
+
+## 目录
+
+- [它能做什么](#它能做什么)
+- [风险与免责声明](#风险与免责声明)
+- [环境要求](#环境要求)
+- [快速开始](#快速开始)
+- [日常使用](#日常使用)
+- [配置](#配置)
+- [它对系统做了什么](#它对系统做了什么)
+- [Tappo 官方更新时怎么办](#tappo-官方更新时怎么办)
+- [排障](#排障)
+- [常见问题](#常见问题)
+- [项目结构](#项目结构)
+- [开发与测试](#开发与测试)
+- [English](#english)
+- [许可证](#许可证)
+
+## 它能做什么
+
+WuwaTappo（鸣潮 Tappo 桌宠）左右各有一个宝箱，每个 30 分钟冷却一次，开启消耗 **1000 字元**。
+字元来自桌宠的"鼓掌"计数：你敲一下键盘或点一下鼠标，桌宠拍一次手，计数加一，攒够一定数量由官方入账。
+
+| 功能 | 说明 |
+|---|---|
+| 自动开箱 | 到点就开。开完记录时刻，下一次冷却还剩 15 秒时开始每 15 秒看一眼，其余时间不碰宝箱 |
+| 自动攒字元 | 字元余额不足 2000 时，按"手速点击"的节奏（平均约 3.8 次/秒）调用页面里的计数接口补齐；有单日上限和停滞保护 |
+| 开箱核对 | 点击后 12 秒内核对是否真的开了（字元扣了 / 就绪时间变了），没开就再点，最多 3 次 |
+| 失败自动恢复 | 网络超时按 60 → 180 → 600 秒阶梯重试；掉登录、调试连接断开**不**计入失败，恢复后立刻继续 |
+| 开机自启 | 登录 Windows 后由计划任务拉起守护，守护再把桌宠带起来 |
+| 自我保护 | 同一时间只会有一个守护；主循环卡死超过 15 分钟自动转储现场并重启自己 |
+| 官方更新修复 | Tappo 官方更新卡住时一键完成（见 [Tappo 官方更新时怎么办](#tappo-官方更新时怎么办)） |
+| 体检 | `status` 一条命令看清全局，发现问题直接给出对应的处理命令 |
+
+工作原理一句话：桌宠界面是一个 WebView2 页面，守护通过本机调试端口（`127.0.0.1:9223`）读取页面状态、
+在宝箱就绪时触发按钮自己的点击逻辑——和手动点击走的是完全同一条应用内链路。
+更细的说明见 [docs/development.md](docs/development.md)。
+
+## 风险与免责声明
+
+- **自动开箱**只是替你"在场点击"，性质等同于挂机。
+- **自动攒字元**是直接调用页面内的计数接口，相当于凭空产生打字/点击计数。速率做成了拟人水平、
+  有单日上限，本地长期实测都能正常入账，但它**不是官方认可的获取方式**，理论上存在被判定为
+  活动异常的可能（活动奖励被回收、账号受限之类——我没有遇到过，也无法替你保证）。
+  介意的话关掉它，只保留自动开箱：
+
+  ```bat
+  python tappo.py config set farm_enable false
+  python tappo.py restart
+  ```
+
+- 本工具按"现状"提供，不附带任何形式的担保。是否使用、如何使用由你决定，后果由你承担。
+
+## 环境要求
+
+| 项目 | 要求 |
+|---|---|
+| 操作系统 | Windows 10 / 11（x64） |
+| WuwaTappo | **国服**官方桌宠，用官方安装包默认方式安装（装到 `C:\Program Files\WuwaTappo`）。在 1.0.4 / 1.0.5 / 1.0.6 上验证过 |
+| Python | 3.8 或更新（在 3.11 / 3.12 上测试过）。从 [python.org](https://www.python.org/downloads/) 安装时勾选 **Add python.exe to PATH**。**不需要安装任何第三方包** |
+| 权限 | 普通用户权限即可。只有"官方更新修复"那一步需要点一次 UAC |
+
+## 快速开始
+
+1. 安装 WuwaTappo 并在桌宠上**登录**一次。
+2. 安装 Python（见上表）。
+3. 把本仓库下载或 `git clone` 到一个以后不来回挪动的本地目录，例如 `D:\Tools\wuwa-tappo-autochest`。
+   路径里有中文、空格都没问题——所有脚本都按自己所在位置推导路径。
+4. 双击 **`安装开机自启.bat`**（或在目录里运行 `python tappo.py install`）。它会依次做四件事并打印结果：
+   检查环境 → 写兼容性标志 → 注册开机自启任务并启动守护 → 体检确认。
+5. 完事。守护会自己把桌宠带起来，之后每次登录 Windows 自动运行。
+
+想确认状态，双击 **`查看状态.bat`**，最后一行是 `[OK] 一切正常` 就没问题。
+
+> 杀毒软件如果对"计划任务启动 pythonw"报警：这是本工具唯一的行为模式，代码全部在本仓库里，
+> 没有混淆、没有联网下载，可以对照 [它对系统做了什么](#它对系统做了什么) 逐条核对。
+
+## 日常使用
+
+### 双击就能用
+
+| 我想…… | 双击这个 |
+|---|---|
+| 安装 / 重装（目录搬家之后） | `安装开机自启.bat` |
+| 看看是不是一切正常 | `查看状态.bat` |
+| 看最近发生了什么 | `查看日志.bat` |
+| 重启守护 | `重启守护.bat` |
+| Tappo 官方更新卡住了 | `更新Tappo.bat` |
+| 彻底卸载 | `卸载开机自启.bat` |
+
+### 命令行
+
+上面的 `.bat` 调用的都是同一个入口 `tappo.py`：
+
+```text
+python tappo.py install             安装：检查环境 → 兼容性标志 → 开机自启任务 → 启动守护
+python tappo.py uninstall           卸载：删任务、停守护、移除兼容性标志（Tappo 本体和数据不动）
+python tappo.py start|stop|restart  启停守护（不动 Tappo）
+python tappo.py status              只读体检，有问题会直接给出对应的处理命令
+python tappo.py log [-n 行数] [-f]  看日志（-f 持续跟踪，Ctrl+C 退出）
+python tappo.py stats [天数]         每天开了多少箱、周期踩得准不准
+python tappo.py config [set|unset]  查看 / 修改 config.json
+python tappo.py update              Tappo 官方更新卡住时一键完成（需要点一次 UAC）
+python tappo.py run [--once]        前台运行守护，看实时输出（调试用）
+```
+
+`status` 和 `config` 的输出是中文；`.bat` / `.ps1` 里的提示是英文（原因见 [开发约定](docs/development.md#几个硬约定)）。
+
+### 装好之后，它会这样运转
+
+- **关掉桌宠 → 守护跟着退出。** 在托盘图标上退出 Tappo 后，守护一两分钟内自己也停掉，不会把宠物复活。
+  想恢复：双击 `重启守护.bat`（会一并把宠物带起来），或者重启电脑。
+  守护分不清是你关的还是 Tappo 自己崩了，所以两种情况都会退出——发现宝箱没在自动开了，
+  `python tappo.py status` 会告诉你，双击 `重启守护.bat` 即可。想让守护"只要自己在跑就把桌宠拉回来"：
+  `python tappo.py config set follow_pet_exit false`。
+- **守护在、桌宠不在 → 自动把桌宠带起来**（以正确的方式：普通权限 + 调试端口）。
+- **自己手动打开了 Tappo**（开始菜单 / 桌面图标）：这样启动的桌宠不带调试端口，守护连不上，
+  最多 10 分钟一次会把它关掉再重新拉起，期间桌宠会闪一下。所以装了本工具之后，**让守护来开 Tappo 就好**。
+- **电脑睡眠或关机**：这段时间不开箱。醒来后守护按存盘的节奏继续，错过的箱子不补。
+- **登录令牌约 3 天过期一次**：日志出现「已掉登录」，在桌宠上登录一次即可，守护 15 秒内自动恢复，不用重启。
+- **永远只有一个守护**：重复启动、计划任务自动重启、看门狗拉起的替代进程，后到的都会自己退出。
+- **目录搬家或改名之后要重新运行一次 `安装开机自启.bat`**：计划任务里记的是绝对路径。
+  忘了也不要紧，`status` 会发现任务指向旧目录并提醒你。
+
+## 配置
+
+所有可调项都在目录下的 `config.json` 里。**没有这个文件时全部使用内置默认值**，所以不配置也完全能用。
+
+```text
+python tappo.py config                        查看每一项的当前值、来源和允许范围
+python tappo.py config set farm_enable false  修改
+python tappo.py config unset farm_enable      删掉某一项，回到默认值
+```
+
+| 配置项 | 默认 | 含义 | 允许范围 |
+|---|---|---|---|
+| `follow_pet_exit` | `true` | 关掉桌宠后，守护是否跟着退出。`false` = 只要守护在跑，桌宠不在就把它拉回来 | `true` / `false` |
+| `farm_enable` | `true` | 字元不足时是否自动攒字元。`false` = 只自动开箱 | `true` / `false` |
+| `farm_top_up_to` | `2000` | 有效余额低于此值开始攒，攒到此值停止 | 1000 ~ 10000000 的整数 |
+| `farm_max_per_day` | `100000` | 单日最多攒多少次（保险丝；双箱满负荷一天约需 9.6 万） | 0 ~ 1000000 的整数 |
+| `farm_chunk_sec` | `15` | 静默期每轮攒多少秒。**不要调低**：供给会跟不上消耗，宝箱会晚开 | 15 ~ 60 的整数 |
+| `farm_watch_chunk_sec` | `8` | 盯箱期每轮最多攒多少秒（不能挤占"每 15 秒查一次按钮"的节奏） | 0 ~ 13 的整数 |
+
+- 配置在守护启动时读取，**改完要 `python tappo.py restart` 才生效**。
+- 配置文件里有任何不认识的项或不合法的值时，守护**拒绝启动**并在日志里写明原因，`status` 也会指出来。
+  这是故意的：想关掉攒字元却把键名写错时，带着默认值悄悄继续跑才是最坏的结果。
+
+## 它对系统做了什么
+
+这个工具对系统的全部改动就下面这些，`uninstall` 会把前两处还原，第三处删掉目录即可：
+
+| # | 改动 | 具体内容 | 谁写入 | 谁移除 |
+|---|---|---|---|---|
+| 1 | **注册表的一个值** | `HKCU\Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers` 下新增值：`C:\Program Files\WuwaTappo\WuwaTappo.exe` = `RUNASINVOKER`。作用：Tappo 的程序清单要求管理员权限，这个标志让它按普通权限启动——这是调试端口能生效、守护能接管它的前提。只影响 Tappo 这一个程序 | `install` | `uninstall`（如果这个值里还带有你自己的其他兼容性设置，只摘掉 `RUNASINVOKER`，其余保留） |
+| 2 | **一个计划任务** | 名为 `WuwaTappoAutoChest`：当前用户登录时，以普通权限运行 `pythonw.exe <本目录>\tappo_autochest.py`，工作目录是本目录；不限运行时长；失败后每 2 分钟重启、最多 3 次；已在运行时不重复启动 | `install` | `uninstall` |
+| 3 | **本目录里的文件** | `tappo_autochest.log`（运行日志）、`tappo_watch_state.json`（开箱时刻）、`config.json`（可选配置）、`tappo_update.log`（跑过 update 才有）、`tappo_hang_dump.log`（守护卡死才有） | 守护 / `tappo.py` | 删除整个目录 |
+
+除此之外它还会**启动和结束一些进程**，范围仅限于：
+
+- 启动：守护自己、WuwaTappo。
+- 结束：本工具自己的守护；不带调试端口的 WuwaTappo（关掉后立刻用正确方式重开）；卡死并占着调试端口的旧更新安装器。
+- `update` 命令（你主动运行、点过 UAC 的那一步）：结束 WuwaTappo 和更新安装器、运行已经下载好的官方安装包。
+
+启动 Tappo 时用到一个环境变量 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9223`，
+它**只存在于启动 Tappo 的那个 PowerShell 进程里**，随进程传给 Tappo，不写进系统或用户的环境变量。
+
+**只读取、不写入**的东西：Tappo 自己的卸载登记（用来找安装位置）、更新安装器的日志
+（`%TEMP%\WuwaTappoInstaller\installer-shell-debug.log`）、进程列表、计划任务定义。
+
+**网络**：只连接本机的 `127.0.0.1:9223` / `[::1]:9223`（桌宠的调试端口）。不向任何其他地址发起连接，
+不上报任何数据——字元入账是 Tappo 自己完成的。
+
+**它不会做的事**：
+
+- 不需要管理员权限（`update` 那一步除外），不申请、不提权
+- 不安装任何 pip 包，不往 Python 的 `site-packages` 或系统任何目录写文件
+- 不注册服务、驱动、防火墙规则、开机启动项（`Run` 键）、系统级或用户级环境变量
+- 不修改 Tappo 的程序文件，不读写 Tappo 的数据，不碰游戏客户端和游戏文件
+- 不模拟键盘鼠标，不占用前台窗口
+
+> **关于调试端口的安全提示**：`9223` 只监听本机回环地址，局域网访问不到。但本机上的任何程序
+> （包括同一台电脑上的其他用户账户）都可以通过它操作 Tappo 页面，而页面里带着你的登录态。
+> 在多人共用的电脑上使用时请留意这一点。
+
+## Tappo 官方更新时怎么办
+
+**更新卡住时：双击 `更新Tappo.bat`（或 `python tappo.py update`），弹出的 UAC 点「是」，等它自己跑完。**
+
+### 为什么会卡
+
+Tappo 的程序清单要求管理员权限，而本工具为了拿到调试端口，用兼容性标志让它以**普通权限**运行
+（见上表第 1 项）。于是它自己拉起的更新安装器也是普通权限，**写不了 `C:\Program Files`**。
+v1.0.6 起安装器窗口会显示「无法替换应用文件，文件可能仍被其他程序占用……请退出 WuwaTappo 后点击重试安装」——
+这条提示是错的，真实原因在 `%TEMP%\WuwaTappoInstaller\installer-shell-debug.log`
+（`拒绝访问。 (os error 5)` / `INSTALL_FILE_REPLACE_FAILED`）。所以下面这些都没用：点「重试安装」、
+`卸载开机自启.bat`、`重启守护.bat`。
+
+用管理员权限装又能装上，但安装器装完会把 Tappo 以管理员身份重新拉起来，守护既连不上也关不掉它。
+所以 `update` 一次做完，只需点一次 UAC：
+
+1. 停掉守护，免得它在安装中途把 Tappo 拉起来抢文件
+2. 以管理员权限：关掉 Tappo 和卡住的安装器 → 用官方同样的参数静默安装已下载好的安装包
+   （`/P /UPDATE /OTAEXE=… /ARGS`）→ 关掉安装器重新拉起的**管理员权限 Tappo**
+3. 重启守护，由它把新版 Tappo 以正确方式（普通权限 + 调试端口）拉起来
+
+### 几个别踩的坑
+
+- **装完后 Tappo 在、守护却没反应**：这是安装器以管理员身份拉起的实例。运行 `python tappo.py update` 即可——
+  它认得已经装好的版本，只做关闭和重启。`重启守护.bat` 解决不了，它同样没有管理员权限。
+- UAC 点了「否」：再跑一次就行。
+- 更新窗口还开着、显示"正在安装"时**先等它**：安装器在干活时守护会主动让路，装完自己恢复。
+  只有它卡住不动（日志停在失败状态）才需要 `update`。
+
+### 守护这边不用你操作
+
+- 检测到更新安装器正在运行：主动让路，不抢着启动 Tappo
+- 安装器没权限卡死：日志里直接写明真实原因，并提示用 `更新Tappo.bat`
+- 卡死的旧安装器占着调试端口：拉起 Tappo 前先把它关掉
+- 卡死超过 10 分钟：守护把当前版本的 Tappo 拉回来继续开箱
+
+### 更新完成之后
+
+Tappo 更新可能改动前端（宝箱按钮的选择器、字元计数接口的名字）。在目录里跑一遍：
+
+```text
+python tools/scan_bundle.py
+```
+
+它会拉取新版页面引用的全部 JS，核对守护依赖的 8 个选择器 / 字段是否还在，并统计反自动化检测相关的关键字，
+最后给出结论（只读，不改任何东西）。结论是"8/8 都在"就可以继续用；缺了的话请提 Issue。
+反检测关键字里 `devtools` 的命中来自 Vue i18n 的开发钩子和一个构建开关（`is_devtools_hotkeys_build`），
+不是检测逻辑；需要留意的是 `isTrusted`、`webdriver` 这类出现非零计数。
+
+## 排障
+
+**拿不准就先运行 `python tappo.py status`**，它会列出发现的问题和对应的命令。下面是常见情况：
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| 日志反复出现「暂无就绪宝箱」或「静默巡检」 | 正常状态（30 分钟冷却中） | 不用处理 |
+| 「已掉登录」 | 令牌过期（约 3 天一次），属正常 | 在桌宠上重新登录一次。守护 15 秒内自动恢复 |
+| 「点击未生效，N 秒后重试」 | 网络超时（Tappo 自己的日志里是 `chests/open timeout`） | 守护会自动重试，不用处理 |
+| 「已有守护实例在运行，本实例直接退出」 | 单实例保护生效 | 不用处理 |
+| 「启动脚本失败……RUNASINVOKER compatibility flag is not set」 | 兼容性标志丢了（例如手动清过注册表） | `python tappo.py install` |
+| 「无法接管：当前 Tappo 实例是管理员权限」 | 更新安装器以管理员身份拉起了 Tappo | `python tappo.py update` |
+| 「Tappo 在运行但调试端口不通」且过一会儿桌宠闪了一下 | 你手动开了 Tappo，守护正在关掉它重新拉起 | 正常，不用处理；以后让守护来开 |
+| 日志长时间不更新、`status` 说守护没在运行 | 守护被结束了 | `python tappo.py start`（或双击 `重启守护.bat`） |
+| `status` 说任务指向别的目录 | 目录搬家/改名了 | `python tappo.py install` |
+| `status` 说 `config.json` 有误 | 配置写错，守护拒绝启动 | 按提示改好，`python tappo.py config` 可直接看到每一项，然后 `restart` |
+| 想知道某次失败的真正原因 | — | 打开 `%LOCALAPPDATA%\com.kuro.wuwatappo.cn\logs\Wuwa Tappo.log`（**时间是 UTC**，要 +8 小时），搜 `chests/open`：`network_error=timeout` 是网络问题，`code=10002` 是令牌过期 |
+| 完全重置 | — | `卸载开机自启.bat`，再 `安装开机自启.bat` |
+
+**在任务管理器里结束 `pythonw.exe` 之前先看路径**：命令行里带 `tappo_autochest.py` 的才是本守护
+（内存十几 MB，结束它宝箱就不自动开了）。别的 `pythonw.exe` 可能是你电脑上其他软件的后台，不要顺手结束。
+命令行一栏是空的通常是权限更高的进程，那不是守护。
+
+## 常见问题
+
+**会被封号吗？**
+自动开箱等同于挂机点击。自动攒字元不是官方认可的获取方式，存在理论风险，见 [风险与免责声明](#风险与免责声明)。
+我没有遇到过问题，但无法替你保证。介意就 `python tappo.py config set farm_enable false`。
+
+**为什么不做成双击就能用的 exe？**
+那样要么引入打包工具和几十 MB 的体积，要么容易被杀毒软件误报。现在的形态是"几个能直接读的脚本 + 一个统一入口"，
+所有行为一目了然，也便于在 Tappo 更新后马上修。代价是需要装 Python。
+
+**电脑锁屏 / 在玩游戏时能用吗？**
+能。它不占用前台，不模拟键鼠，只在后台和本机的 Tappo 页面通信。
+
+**能开多少箱？**
+上限是左右各 48 箱/天（共 96）。`python tappo.py stats 7` 可以看每天的实际情况。
+
+**关了电脑还会计时吗？**
+不会。它是按"上次开箱时刻 + 30 分钟"本地排程的，关机期间的箱子不补。
+
+**换电脑 / 多台电脑怎么办？**
+每台电脑各自安装一份即可，互不影响。但同一个账号同时只能登录一台——请在要用的那台桌宠上登录。
+
+**怎么彻底删掉？**
+`卸载开机自启.bat`（还原注册表值、删除计划任务、停止守护），然后把整个目录删掉。
+Tappo 本身、它的数据、你的字元都不受影响；之后手动启动 Tappo 会恢复官方的启动方式（每次弹 UAC）。
+
+## 项目结构
+
+```text
+.
+├── tappo.py                 统一命令行入口：安装 / 卸载 / 启停 / 体检 / 日志 / 统计 / 配置 / 更新
+├── tappo.bat                给双击用的 .bat 调用的分发器（负责找到 Python）
+├── tappo_autochest.py       守护本体：开箱、攒字元、排程、失败处理、看门狗
+├── cdp.py                   Chrome DevTools 协议客户端（含一个约 150 行的标准库 WebSocket 实现）
+├── 安装开机自启.bat 等 6 个  双击即用的入口，见上面的表格
+├── scripts/                 对系统做实际操作的 PowerShell 脚本
+│   ├── common.ps1             公共函数：找 Python、找 Tappo、找/停守护
+│   ├── daemon.ps1             守护与开机自启任务的管理（register / start / stop / restart / remove）
+│   ├── start_tappo.ps1        带调试端口启动 Tappo（守护调用；会先检查兼容性标志）
+│   ├── apply_update.ps1       官方更新修复（非提权部分）
+│   └── apply_update_elevated.ps1  官方更新修复（提权部分，由上一个脚本拉起）
+├── tools/
+│   └── scan_bundle.py       Tappo 更新后的前端兼容性扫描（只读）
+├── tests/                   自动测试，`python tests/run_all.py`
+└── docs/
+    └── development.md       原理细节、开发约定、测试说明
+```
+
+运行后目录里还会多出日志、`tappo_watch_state.json`、可选的 `config.json`，这些都已在 `.gitignore` 里。
+
+## 开发与测试
+
+```text
+python tests/run_all.py
+```
+
+三个测试文件，全部离线，不需要连真实的 Tappo：
+
+| 文件 | 覆盖内容 |
+|---|---|
+| `tests/test_cdp.py` | WebSocket 客户端：帧编解码向量、握手、超时后连接不作废、分片重组、回应 ping、Closing 握手。机器上如果装有第三方库 `websockets`，会多跑一项拿它当服务端的严格对照测试 |
+| `tests/test_failure_policy.py` | 守护的失败处理（掉登录 / 重登 / 网络超时 / 连接异常 / 入账停滞）、配置校验、单实例锁、拉起失败的日志 |
+| `tests/test_scripts.py` | 脚本与命令行的沙箱测试：用临时的任务名、临时注册表键和临时目录把"安装 → 启停 → 配置 → 卸载"真的跑一遍，并核对真实的任务和标志全程没被碰过 |
+
+架构、约定、Tappo 更新后的适配流程见 [docs/development.md](docs/development.md)。
+
+## English
+
+Unofficial automation for **WuwaTappo** (Kuro Games' Wuthering Waves desktop pet, CN version): opens both
+treasure chests the moment their 30-minute cooldown ends and tops up the "字元" currency when it runs low,
+so chests keep opening while you are away (96/day measured, the theoretical maximum).
+
+- Windows 10/11 + Python 3.8+, **no third-party packages**
+- One entry point: `python tappo.py install|uninstall|start|stop|restart|status|log|stats|config|update|run`
+  (plus double-click `.bat` wrappers with Chinese file names)
+- Touches the system in exactly two places — one `HKCU` compatibility-flag value and one scheduled task —
+  both reverted by `uninstall`. No admin rights needed (one UAC prompt only in the optional update fixer).
+  It talks only to `127.0.0.1:9223`, the pet's own DevTools port, and simulates no keyboard/mouse input.
+- **Use at your own risk.** The currency top-up calls the pet page's own click counter; it is not an
+  officially sanctioned way to earn currency. Disable it with `python tappo.py config set farm_enable false`.
+- Documentation is in Chinese (the app itself is Chinese-only).
+
+## 许可证
+
+[MIT](LICENSE)。WuwaTappo、《鸣潮》及相关名称归库洛游戏所有；本仓库不包含任何来自官方应用的文件。
