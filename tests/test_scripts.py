@@ -64,7 +64,7 @@ BOX = Path(tempfile.mkdtemp(prefix="tappo_sandbox_"))
 (BOX / "scripts").mkdir()
 for f in (ROOT / "scripts").glob("*.ps1"):
     shutil.copy(f, BOX / "scripts" / f.name)
-for name in ("cdp.py", "tappo.py", "tappo.bat", "rewards.py", "report.py", "odds.py", "community.py"):
+for name in ("cdp.py", "tappo.py", "tappo.bat", "rewards.py", "report.py", "odds.py", "community.py", "images.py"):
     shutil.copy(ROOT / name, BOX / name)
 src = (ROOT / "tappo_autochest.py").read_text(encoding="utf-8")
 entry = 'if __name__ == "__main__":\n    main()'
@@ -273,8 +273,9 @@ try:
     launcher = (ROOT / "查看战报.bat").read_bytes()
     check("S9b report --no-open：在（沙箱）目录里生成战报网页并返回 0，没有记录时页面如实说明",
           code == 0 and "<h1>" in page and "还没有开箱记录" in out and "战报已生成" in out)
-    check("S9c 查看战报.bat 是纯 ASCII，调用 tappo.bat report；没有残留的临时文件",
-          launcher.isascii() and b'tappo.bat" report' in launcher and not (BOX / "tappo_report.html.tmp").exists())
+    check("S9c 查看战报.bat 是纯 ASCII，调用 tappo.bat report；没有残留的临时文件；没有物品图片时 report 不联网、不建缓存目录",
+          launcher.isascii() and b'tappo.bat" report' in launcher and not (BOX / "tappo_report.html.tmp").exists()
+          and "物品图片缓存" not in out and not (BOX / "tappo_images").exists())
 
     # ---- S9d 去敏导出：export 命令（沙箱里没有开箱记录 → 全 0）----
     KEYS = {"schema", "tool", "generated", "contributor", "recorded", "unidentified", "rarity",
@@ -334,6 +335,18 @@ try:
           and without_date(shown) == without_date(exported)
           and "IP 地址和提交时间" in out and "没有发送任何东西" in out
           and not (BOX / "community.json").exists() and not (BOX / "tappo_bag.json").exists())
+    code, out = cli_run("submit", "--dry-run", "--to", "https://example.invalid/tappo-odds", "--uid", "100123678")
+    try:
+        hinted = json.loads(out.split("\n以上就是要发送的全部内容")[0].split("\n\n")[-1])
+    except ValueError:
+        hinted = None
+    code_bad, out_bad = cli_run("submit", "--dry-run", "--to", "https://example.invalid/tappo-odds", "--uid", "1234")
+    check("S9i submit --uid … --dry-run：要发送的内容只多一个 uid_hint（首两位 + 末三位），说明它会被公开；"
+          "完整的 UID 不出现在输出里；--uid 不足 8 位 → 退出码 1、说明要求、什么都不发",
+          code == 0 and isinstance(hinted, dict) and set(hinted) == KEYS | {"uid_hint"} and hinted.get("uid_hint") == "10678"
+          and without_date({k: v for k, v in hinted.items() if k != "uid_hint"}) == without_date(exported)
+          and "10****678" in out and "公开的贡献者名单" in out and "100123678" not in out and "没有发送任何东西" in out
+          and code_bad == 1 and "至少 8 位" in out_bad and "地址" not in out_bad)
     launchers = {name: (ROOT / name).read_bytes() for name in ("提交爆率数据.bat", "查看社区爆率.bat")}
     check("S9h 提交爆率数据.bat / 查看社区爆率.bat 是纯 ASCII，分别调用 tappo.bat submit / community，末尾有 pause",
           all(data.isascii() and b"pause" in data for data in launchers.values())

@@ -1,0 +1,40 @@
+# 社区总概率的快照：把服务器上的数字和图片存进仓库（community/ 目录：一张图、一份数字、一页说明），
+# 数字变了才提交。看的人只读仓库，不碰服务器——所以引用这张图的人再多，也不会给服务器添负担。
+#
+# 默认只认手动触发：仓库的 Actions 页面 → 左边选 community-snapshot → Run workflow。
+# 要每天自动跑：仓库的 Settings → Secrets and variables → Actions → Variables 里加一个变量
+#   TAPPO_SNAPSHOT = true
+# 这一步要由仓库的主人自己做（什么时候把数字公开出来，是主人决定的）。
+# 想不带贡献者名单（只有 UID 记号的那些人）：把下面 --repo 那一段换成 --no-members。
+name: community-snapshot
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "25 1 * * *"        # 每天 UTC 01:25 = 北京时间 09:25
+
+permissions:
+  contents: write               # 只有这一个工作流需要往仓库里提交
+
+jobs:
+  snapshot:
+    if: github.event_name == 'workflow_dispatch' || vars.TAPPO_SNAPSHOT == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: 取快照（只下载，不提交任何数据）
+        run: python tools/community_snapshot.py community --repo "https://github.com/${{ github.repository }}"
+      - name: 数字变了才提交
+        run: |
+          if [ -n "$(git status --porcelain -- community)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add community
+            git commit -m "data: 社区总概率快照（$(date -u +%Y-%m-%d)）"
+            git push
+          else
+            echo "数字没变，不用提交"
+          fi

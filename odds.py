@@ -10,6 +10,7 @@
   - 新增 / 重复不是开箱本身的概率（取决于这个人已经有多少收集物），只是照实计数
 
 去敏导出里只有汇总后的整数：没有账号、设备、时间戳，也没有任何一件物品的名字。
+唯一的例外是可选的 uid_hint：提交的人自己选择带上的「UID 记号」（首两位 + 末三位），见 uid_hint_of()。
 """
 import math
 import re
@@ -36,6 +37,13 @@ FIRST_DAY = date(2026, 12, 7)                             # 去敏导出是 1.2.
 FIRST_MONTH = "2026-12"                                   # 开箱记录是 1.1.0 才有的
 MAX_COUNT = 1_000_000                                     # 一天最多 96 箱，一百万箱要一万多天
 MAX_PER_DAY = 96                                          # 左右各 48 箱（每箱冷却 30 分钟）：一天物理上开不出更多
+# 可选的 uid_hint = 游戏 UID 的首两位 + 末三位（5 个数字）。提交的人自己选要不要带；只是给人看的记号，
+# 不用来去重（5 位数字会撞：两个人带上一样的记号时不能当成同一个人）。完整的 UID 哪里都不存
+UID_HINT_RE = re.compile(r"[0-9]{5}")                     # 只认 ASCII 数字：服务端的 \d 也不认全角数字，两边要一致
+UID_MIN_DIGITS = 8                                        # UID 至少这么多位才取记号：中间至少藏住 3 位
+MAX_MEMBERS = 2000                                        # 名单最多列这么多位（带记号的贡献者一般远不到这个数）
+MEMBER_SHOW = 20                                          # 命令行里最多列这么多位，其余的只报个数
+MEMBER_SHOW_MD = 200                                      # Markdown（贴进文档的）里最多列这么多位
 
 
 # ---------------------------------------------------------------------------
@@ -135,12 +143,22 @@ def build_export(records, registry, contributor, tool_version, today=None):
     return export_from_tally(tally(records, registry), contributor, tool_version, today)
 
 
-def export_from_tally(t, contributor, tool_version, today=None):
+def uid_hint_of(uid):
+    """游戏 UID → 记号（首两位 + 末三位）。不是纯 ASCII 数字、或者不足 UID_MIN_DIGITS 位（中间藏不住 3 位）→ None。
+    完整的 UID 只在这里经过一下，调用方不留、不显示"""
+    digits = "".join(uid.split()) if isinstance(uid, str) else ""
+    if len(digits) < UID_MIN_DIGITS or not digits.isascii() or not digits.isdigit():
+        return None
+    return digits[:2] + digits[-3:]
+
+
+def export_from_tally(t, contributor, tool_version, today=None, uid_hint=None):
     """一份小计 → 可以公开的导出内容（dict）。里面只有汇总后的整数和一个随机的贡献者编号。
 
     不放进去的：账号和昵称、任何时间戳（只有导出日期，到天）、每箱开在几点、
-    每一件物品的名字和件数、文件路径、机器信息。按月的小计是最细的时间粒度"""
-    return {
+    每一件物品的名字和件数、文件路径、机器信息。按月的小计是最细的时间粒度。
+    uid_hint（可选）：合格的记号才放在最后，不合格或者没给就没有这个键"""
+    out = {
         "schema": SCHEMA,
         "tool": f"wuwa-tappo-autochest {tool_version}",
         "generated": (today or datetime.now()).strftime("%Y-%m-%d"),
@@ -154,6 +172,9 @@ def export_from_tally(t, contributor, tool_version, today=None):
         "by_month": {month: {typ: _compact(t["month"][month][typ]) for typ in TYPES if typ in t["month"][month]}
                      for month in sorted(t["month"])},
     }
+    if isinstance(uid_hint, str) and UID_HINT_RE.fullmatch(uid_hint):
+        out["uid_hint"] = uid_hint
+    return out
 
 
 def ensure_contributor(registry_path=None):
@@ -224,6 +245,7 @@ def _count_block_types(block):
 
 EXPORT_KEYS = ("schema", "tool", "generated", "contributor", "recorded", "unidentified",
                "rarity", "by_type", "by_side", "new_vs_duplicate", "by_month")
+OPTIONAL_EXPORT_KEYS = ("uid_hint",)                  # 可有可无的键：只有这些，别的一律算夹带
 TOOL_RE = re.compile(r"[\w.\- ]{1,60}")
 
 
@@ -233,7 +255,8 @@ def check_export(obj):
     免得有人夹带昵称之类的内容，合并后再被原样发布出去。原因里只说哪一块不对，不回显文件里的内容"""
     if not isinstance(obj, dict):
         return None, "不是一个 JSON 对象"
-    if set(obj) != set(EXPORT_KEYS):
+    keys = set(obj)
+    if not set(EXPORT_KEYS) <= keys or not keys <= set(EXPORT_KEYS + OPTIONAL_EXPORT_KEYS):
         return None, "顶层的键和约定不一致（多了或少了）"
     if type(obj["schema"]) is not int or obj["schema"] != SCHEMA:
         return None, f"schema 不是 {SCHEMA}（别的工具，或不兼容的版本）"
@@ -289,6 +312,11 @@ def check_export(obj):
             return None, f"{name} 的箱数合计和 recorded 对不上"
     if _total(clean["new_vs_duplicate"]) > recorded:
         return None, "新增 + 重复 比 recorded 还多"
+    if "uid_hint" in obj:
+        hint = obj["uid_hint"]
+        if not isinstance(hint, str) or not UID_HINT_RE.fullmatch(hint):
+            return None, "uid_hint 不是 5 个数字"
+        clean["uid_hint"] = hint
     return clean, None
 
 
@@ -298,18 +326,42 @@ def validate_export(obj):
 
 
 MERGED_KEYS = ("contributors", "total", "unidentified", "rarity", "type", "side", "new", "duplicate", "month")
+OPTIONAL_MERGED_KEYS = ("members",)                    # 带 UID 记号的贡献者名单（见 members()）：新版服务器才随汇总一起回
+
+
+def _check_members(value, contributors):
+    """汇总里可选的 members → [{uid_hint, recorded}] 的副本；不合格返回 None。
+    名单里的记号会打到终端上，所以只认 5 个 ASCII 数字：藏不进控制字符"""
+    if not isinstance(value, list) or len(value) > min(MAX_MEMBERS, contributors):
+        return None
+    rows = []
+    for row in value:
+        if (not isinstance(row, dict) or set(row) != {"uid_hint", "recorded"}
+                or not isinstance(row["uid_hint"], str) or not UID_HINT_RE.fullmatch(row["uid_hint"])
+                or type(row["recorded"]) is not int or row["recorded"] < 0):
+            return None
+        rows.append(dict(row))
+    return rows
 
 
 def check_merged(obj):
     """检查一份合并后的汇总（结构同 sum_exports()）→ (规范化后的汇总或 None, 原因或 None)。
     用在服务器回给 python tappo.py submit / community 的数字上：服务器发来的东西同样不可信，
     结构不对就不显示，免得把乱七八糟的内容打到终端上"""
-    if not isinstance(obj, dict) or set(obj) != set(MERGED_KEYS):
+    if not isinstance(obj, dict):
+        return None, "汇总的键和约定不一致（多了或少了）"
+    keys = set(obj)
+    if not set(MERGED_KEYS) <= keys or not keys <= set(MERGED_KEYS + OPTIONAL_MERGED_KEYS):
         return None, "汇总的键和约定不一致（多了或少了）"
     for key in ("contributors", "total", "unidentified"):
         if type(obj[key]) is not int or obj[key] < 0:
             return None, f"{key} 不是非负整数"
     clean = dict(obj)
+    if "members" in obj:
+        rows = _check_members(obj["members"], obj["contributors"])
+        if rows is None:
+            return None, "members 不合格：只能是 {uid_hint, recorded} 的列表，人数不超过贡献者数"
+        clean["members"] = rows
     clean["rarity"] = _count_block(obj["rarity"], ORDER)
     clean["type"] = _nested(obj["type"], TYPES, ORDER)
     clean["new"], clean["duplicate"] = _count_block(obj["new"], ORDER), _count_block(obj["duplicate"], ORDER)
@@ -374,6 +426,14 @@ def merge_exports(objs):
     objs = list(objs)
     kept = [clean for clean, _ in map(check_export, objs) if clean]
     return sum_exports(pick_latest(kept)), len(objs) - len(kept)
+
+
+def members(latest):
+    """带了 UID 记号的贡献者的名单 → [{uid_hint, recorded}]：箱数多的在前，一样多按记号排，最多 MAX_MEMBERS 位。
+    没带记号的人不出现，所以名单比总人数短是正常的；记号不用来去重，两个人记号一样就各算一位"""
+    rows = [{"uid_hint": e["uid_hint"], "recorded": e["recorded"]}
+            for e in latest.values() if UID_HINT_RE.fullmatch(e.get("uid_hint") or "")]
+    return sorted(rows, key=lambda m: (-m["recorded"], m["uid_hint"]))[:MAX_MEMBERS]
 
 
 # ---------------------------------------------------------------------------
@@ -461,6 +521,24 @@ def _cells(counts, n):
     return [pct(counts.get(r, 0) / n) for r in ORDER]
 
 
+def mask_hint(hint):
+    """记号 12389 → 12****389（四颗星只是提醒中间藏着位数，藏的位数不一定正好是 4）；不合格的记号 → 空串"""
+    return f"{hint[:2]}****{hint[2:]}" if UID_HINT_RE.fullmatch(hint or "") else ""
+
+
+def member_lines(t):
+    """汇总里可选的「带 UID 记号的贡献者」名单 → 逐行文本（最多列 MEMBER_SHOW 位）；没有名单就不输出"""
+    rows = t.get("members") or []
+    if not rows:
+        return []
+    width = max(len(f"{row['recorded']:,}") for row in rows)
+    out = ["", "带 UID 记号的贡献者（记号 = 自己愿意提供的 UID 首两位 + 末三位，真假无法验证；箱数多的在前）："]
+    out += [f"  {i:>3}  {mask_hint(row['uid_hint'])}  {row['recorded']:>{width},} 箱" for i, row in enumerate(rows[:MEMBER_SHOW], 1)]
+    if len(rows) > MEMBER_SHOW:
+        out.append(f"       另有 {len(rows) - MEMBER_SHOW} 位没有列出")
+    return out
+
+
 def markdown(t):
     """一份小计 → 可以直接贴进文档的 Markdown：颜色总表，再按类型、左右箱、月份各一张"""
     if not t["total"]:
@@ -500,4 +578,12 @@ def markdown(t):
             n = sum(counts.values())
             lines.append(f"| {'时刻未知' if month == UNKNOWN_MONTH else month} | {n:,} "
                          + "| " + " | ".join(_cells(counts, n)) + " |")
+    marked = t.get("members") or []
+    if marked:
+        lines += ["", "**带 UID 记号的贡献者**（记号 = 自己愿意提供的 UID 首两位 + 末三位，真假无法验证）", "",
+                  "| # | UID 记号 | 箱数 |", "|---:|---|---:|"]
+        lines += [f"| {i} | {mask_hint(row['uid_hint'])} | {row['recorded']:,} |"
+                  for i, row in enumerate(marked[:MEMBER_SHOW_MD], 1)]
+        if len(marked) > MEMBER_SHOW_MD:
+            lines.append(f"|  | 另有 {len(marked) - MEMBER_SHOW_MD} 位 |  |")
     return lines

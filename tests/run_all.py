@@ -5,6 +5,8 @@
                            websockets 的话，会多跑一项拿它当服务端的对照测试）
   test_report.py           开箱奖励的整理、物品名称词典、本地记录文件、战报网页（离线）
   test_odds.py             爆率统计：置信区间、去敏导出的内容、多份导出的合并与拒收（离线）
+  test_images.py           物品图片的本地缓存：哪些地址肯取、只收位图、补齐缓存的流程、战报怎么用本地文件。
+                           只连本机回环地址上自己起的一台假服务器
   test_failure_policy.py   守护的失败处理、开箱记录、配置校验、单实例锁（离线，不连真实应用）
   test_server.py           「社区总概率」两端：服务端的本地测试、和 Python 对拍、客户端；只连本机回环地址。
                            装了 Node.js 才跑服务端那几项，没装会跳过
@@ -17,7 +19,7 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-FILES = ("test_cdp.py", "test_report.py", "test_odds.py", "test_failure_policy.py", "test_server.py",
+FILES = ("test_cdp.py", "test_report.py", "test_odds.py", "test_images.py", "test_failure_policy.py", "test_server.py",
          "test_scripts.py")
 failed = []
 for name in FILES:

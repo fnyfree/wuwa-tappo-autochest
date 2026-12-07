@@ -4,6 +4,7 @@
 
 const assert = require('assert');
 const rules = require('../rules');
+const badge = require('../badge');
 const app = require('../index');
 
 const results = [];
@@ -326,12 +327,149 @@ const parsed = (r) => JSON.parse(r.body);
     assert.strictEqual((await app.handle({}, fresh(), NOW, { httpContext: broken })).statusCode, 405);   // 上下文本身不像 HTTP 请求：当旧格式
     const old = app.requestOf({ httpMethod: 'post', queryStringParameters: { a: '1' }, body: Buffer.from('{"b":2}').toString('base64'), isBase64Encoded: true });
     assert.deepStrictEqual([old.method, old.query, old.body], ['POST', { a: '1' }, '{"b":2}']);
-    assert.deepStrictEqual(app.requestOf(null), { method: '', headers: {}, query: {}, body: '' });
+    assert.deepStrictEqual([app.requestOf(null), app.requestOf({}, v2('GET'))], [
+      { method: '', path: '/', headers: {}, query: {}, body: '' },
+      { method: 'GET', path: '/', headers: {}, query: {}, body: '' }]);
+  });
+
+  // ============================ U. 可选的 UID 记号 + 名单 ============================
+  // uid_hint = 游戏 UID 的首两位 + 末三位（5 个数字），提交的人自己选要不要带。只是给人看的记号，不拿去去重
+  const C = 'aaaaaaaaaaaaaaaa';
+  const stored = (id, day, counts, received = '2026-12-08') =>
+    Object.assign({ _id: id, received }, make(id, day, counts));             // 直接放进库里的文档（S 组也用）
+  const withHint = (obj, hint) => Object.assign({}, obj, { uid_hint: hint });
+  const wantMembers = (event) => Object.assign({}, event, { headers: Object.assign({ 'x-tappo-members': '1' }, event.headers || {}) });
+  await check('U1 uid_hint：带了对就原样留下，不带就没有这个键', async () => {
+    const r1 = rules.checkExport(make(A, '2026-12-07', { rare: 1 }));
+    assert.strictEqual('uid_hint' in r1.clean, false);
+    const r2 = rules.checkExport(withHint(make(A, '2026-12-07', { rare: 1 }), '12678'));
+    assert.strictEqual(r2.clean.uid_hint, '12678');
+    assert.deepStrictEqual(Object.keys(r2.clean).slice(-1), ['uid_hint']);             // 排在最后，别的顺序不变
+    assert.strictEqual(rules.checkExport(withHint(make(A, '2026-12-07', { rare: 1 }), '00000')).clean.uid_hint, '00000');
+  });
+  await check('U2 uid_hint：不是恰好 5 个数字的一律拒收，并说原因（数字型的、4 位、6 位、带字母、带空格、空的、null、数组、全角）', async () => {
+    const base = make(A, '2026-12-07', { rare: 1 });
+    for (const bad of [12678, '1267', '126789', '1267a', '12 678', '', null, ['12678'], '１２６７８', true, {}]) {
+      assert.deepStrictEqual(rules.checkExport(withHint(base, bad)), { reason: 'uid_hint 不是 5 个数字' }, String(bad));
+    }
+    assert.strictEqual(rules.checkExport(withHint(base, '00000')).clean.uid_hint, '00000');       // 全 0 也算 5 个数字
+  });
+  await check('U3 多出来的别的键照样拒收：可选的只有 uid_hint 一个', async () => {
+    const r = rules.checkExport(Object.assign(make(A, '2026-12-07', { rare: 1 }), { nickname: 'x' }));
+    assert.deepStrictEqual(r, { reason: '顶层的键和约定不一致（多了或少了）' });
+    const r2 = rules.checkExport(withHint(Object.assign(make(A, '2026-12-07', { rare: 1 }), { uid: '123456789' }), '12678'));
+    assert.deepStrictEqual(r2, { reason: '顶层的键和约定不一致（多了或少了）' });        // 完整的 UID 永远不收
+  });
+  await check('U4 名单：带了请求头才随汇总回；只有带了记号的人出现，箱数多的在前；不带记号的人照常算进总数', async () => {
+    const s = fresh();
+    assert.strictEqual(parsed(await post(s, withHint(make(A, '2026-12-07', { rare: 2, common: 8 }), '12678'))).merged.members, undefined);
+    const stored = parsed(await app.handle(wantMembers({ httpMethod: 'POST', body: JSON.stringify(withHint(make(B, '2026-12-07', { rare: 20 }), '98765')) }), s, NOW));
+    assert.deepStrictEqual(stored.merged.members, [{ uid_hint: '98765', recorded: 20 }, { uid_hint: '12678', recorded: 10 }]);
+    await post(s, make(C, '2026-12-07', { rare: 5 }));                                // 第三个人：没带记号
+    const both = await Promise.all([get(s), app.handle(wantMembers({ httpMethod: 'GET' }), s, NOW), app.handle({}, s, NOW, v2('GET', '/', { 'x-tappo-members': '1' }))]);
+    assert.deepStrictEqual(both.map((r) => [parsed(r).merged.contributors, parsed(r).merged.total, parsed(r).merged.members]),
+      [[3, 35, undefined], [3, 35, [{ uid_hint: '98765', recorded: 20 }, { uid_hint: '12678', recorded: 10 }]],
+       [3, 35, [{ uid_hint: '98765', recorded: 20 }, { uid_hint: '12678', recorded: 10 }]]]);
+    assert.deepStrictEqual(parsed(both[1]).merged.members.map((m) => Object.keys(m)), [['uid_hint', 'recorded'], ['uid_hint', 'recorded']]);
+  });
+  await check('U5 记号不拿去去重：两个人带上一样的记号，各算各的；同一个人后来提交不带记号的一份，名单里就不再有这个人', async () => {
+    const s = fresh();
+    await post(s, withHint(make(A, '2026-12-07', { rare: 3 }), '55555'));
+    await post(s, withHint(make(B, '2026-12-07', { rare: 4 }), '55555'));
+    let m = parsed(await app.handle(wantMembers({ httpMethod: 'GET' }), s, NOW)).merged;
+    assert.deepStrictEqual([m.contributors, m.total, m.members], [2, 7, [{ uid_hint: '55555', recorded: 4 }, { uid_hint: '55555', recorded: 3 }]]);
+    await post(s, make(B, '2026-12-07', { rare: 9 }));                                // 更新的一份，没带记号
+    m = parsed(await app.handle(wantMembers({ httpMethod: 'GET' }), s, NOW)).merged;
+    assert.deepStrictEqual([m.total, m.members], [12, [{ uid_hint: '55555', recorded: 3 }]]);
+    const gone = await app.handle(wantMembers({ httpMethod: 'DELETE', queryStringParameters: { contributor: A },
+      headers: { 'x-tappo-members': '1' } }), s, NOW);                                 // 名单的请求头对删除没有影响
+    assert.strictEqual(gone.statusCode, 403);
+  });
+  await check('U6 名单最多列 2000 位；名单本身不受箱数排序以外的内容影响', async () => {
+    const f = fakeDb();
+    const s = app.pgStore(f.db);
+    for (let i = 0; i < 2005; i++) await s.put(withHint(stored(String(i).padStart(5, '0'), '2026-12-07', { common: (i % 7) + 1 }), String(i).padStart(5, '0')));
+    const list = rules.members(await (async () => {
+      const docs = [];
+      for (let skip = 0; ; skip += 200) { const b = await s.list(skip, 200); docs.push(...b); if (b.length < 200) break; }
+      return rules.pickLatest(docs);
+    })());
+    assert.strictEqual(list.length, rules.MAX_MEMBERS);
+    assert.deepStrictEqual(list.slice(0, 2), [{ uid_hint: '00006', recorded: 7 }, { uid_hint: '00013', recorded: 7 }]);
+    assert.ok(list.every((m, i) => i === 0 || list[i - 1].recorded >= m.recorded));
+  });
+
+  // ============================ B. 图片 ============================
+  const empty = rules.sumExports(new Map());
+  await check('B1 图片：还没有人时也是一张完整的图；数字只有 0 和固定的几句话', async () => {
+    const svg = badge.render(empty, NOW);
+    assert.ok(svg.startsWith('<svg xmlns="http://www.w3.org/2000/svg"') && svg.endsWith('</svg>'));
+    for (const needle of ['还没有人提交', '更新于 2026-12-08 12:00', '—', '还没有数据', '带 UID 记号的 0 位']) assert.ok(svg.includes(needle), needle);
+    assert.ok(!/NaN|undefined|Infinity/.test(svg));
+    assert.strictEqual((svg.match(/<text /g) || []).length, 3 + 4 * 4 + 2);             // 标题三行 + 每种颜色四个数 + 脚注两行
+  });
+  await check('B2 图片：有数据时画出占比、区间和箱数；Wilson 区间和手算的一样，全中 / 全不中时也包得住占比', async () => {
+    const [lo, hi] = badge.wilson(50, 100);
+    assert.ok(Math.abs(lo - 0.403827) < 1e-5 && Math.abs(hi - 0.596173) < 1e-5);
+    assert.deepStrictEqual(badge.wilson(3, 0), [0, 0]);
+    for (const n of [1, 2, 10, 96, 1000]) {
+      for (const k of [0, 1, n - 1, n]) {
+        if (k < 0) continue;
+        const [a, b] = badge.wilson(k, n);
+        assert.ok(0 <= a && a <= k / n && k / n <= b && b <= 1, `${k}/${n}`);
+      }
+    }
+    const latest = rules.pickLatest([withHint(make(A, '2026-12-07', { epic: 1, rare: 2, uncommon: 3, common: 94 }, 2), '12678')]);
+    const svg = badge.render(Object.assign(rules.sumExports(latest), { members: rules.members(latest) }), NOW);
+    // 100 箱里金 1 箱的 Wilson 区间手算约 0.18% ~ 5.45%，图上留一位小数
+    for (const needle of ['1 位贡献者 · 100 箱认出内容（另有 2 箱没认出）', '1.0%', '0.2% ~ 5.4%', '94 箱',
+      '带 UID 记号的 1 位', '#f5b942', '#6fd99a']) {
+      assert.ok(svg.includes(needle), needle);
+    }
+    assert.ok(!/NaN|undefined|Infinity/.test(svg));
+  });
+  await check('B3 路由：/badge.svg 是图片（两代网关、带不带前缀都认），其它路径还是 JSON；对图片 POST → 405', async () => {
+    const s = fresh();
+    assert.deepStrictEqual(['/badge.svg', 'badge.svg', '/tappo-odds/badge.svg', '/tappo-odds/badge.svg/'].map((p) => app.routeOf({ path: p })), ['badge.svg', 'badge.svg', 'badge.svg', 'badge.svg']);
+    assert.deepStrictEqual(['/', '', '/tappo-odds', 'tappo-odds/', '/tappo-odds/'].map((p) => app.routeOf({ path: p })), ['', '', '', '', '']);
+    const outs = await Promise.all([
+      app.handle({}, s, NOW, v2('GET', '/badge.svg')),
+      app.handle({ httpMethod: 'GET', path: '/tappo-odds/badge.svg' }, s, NOW),
+      app.handle({}, s, NOW, v2('HEAD', '/tappo-odds/badge.svg')),
+    ]);
+    for (const r of outs) {
+      assert.strictEqual(r.statusCode, 200);
+      assert.strictEqual(r.headers['Content-Type'], 'image/svg+xml; charset=utf-8');
+      assert.strictEqual(r.headers['Cache-Control'], 'public, max-age=600');
+      assert.ok(r.body.startsWith('<svg'));
+    }
+    assert.strictEqual(parsed(await get(s)).ok, true);                                 // JSON 接口不受影响
+    assert.strictEqual((await app.handle({}, s, NOW, v2('GET', '/', { accept: 'image/svg+xml' }))).headers['Content-Type'],
+      'application/json; charset=utf-8');
+    const bad = await app.handle({}, s, NOW, v2('POST', '/badge.svg'));
+    assert.deepStrictEqual([bad.statusCode, parsed(bad)], [405, { ok: false, reason: '图片只接受 GET' }]);
+    assert.strictEqual((await app.handle({}, s, NOW, v2('DELETE', '/badge.svg'))).statusCode, 405);
+  });
+  await check('B4 图片的缓存：十分钟内再看不重新读表，过了十分钟才重读；每次的内容跟着数据走', async () => {
+    const s = fresh();
+    let reads = 0;
+    const counting = { get: (id) => s.get(id), put: (d) => s.put(d), remove: (id) => s.remove(id),
+      list: async (skip, limit) => { reads++; return s.list(skip, limit); } };
+    const draw = app.badgeKeeper(600000);
+    const t0 = Date.UTC(2026, 11, 8, 4);
+    await post(s, make(A, '2026-12-07', { rare: 1 }));
+    const first = await draw(counting, t0);
+    await post(s, make(B, '2026-12-07', { rare: 2 }));
+    const second = await draw(counting, t0 + 599000);                                   // 还在十分钟内：还是旧图
+    assert.strictEqual(reads, 1);
+    assert.strictEqual(second.body, first.body);
+    assert.ok(first.body.includes('1 位贡献者'));
+    const third = await draw(counting, t0 + 600001);                                    // 过期：重读
+    assert.strictEqual(reads, 2);
+    assert.ok(third.body.includes('2 位贡献者') && third.body.includes('更新于 2026-12-08 12:10'));
   });
 
   // ============================ S. 存储（PostgreSQL） ============================
-  const stored = (id, day, counts, received = '2026-12-08') =>
-    Object.assign({ _id: id, received }, make(id, day, counts));
   await check('S1 PostgreSQL：存进去的是一行三列（编号、收到的那天、导出的字段），读出来还原成原来的文档；覆盖写、排序、分页、删除都对', async () => {
     const f = fakeDb();
     const s = app.pgStore(f.db);

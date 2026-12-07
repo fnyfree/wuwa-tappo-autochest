@@ -22,7 +22,9 @@ HIST, REG = _tmp / "history.jsonl", _tmp / "items.json"
 
 
 def listing():
-    return sorted((p.name, p.stat().st_size, p.stat().st_mtime_ns) for p in ROOT.iterdir())
+    """项目目录里的文件（名字、大小、修改时间）。守护一直在写的运行数据不算：日志、开箱记录、物品表、战报、状态文件"""
+    return sorted((p.name, p.stat().st_size, p.stat().st_mtime_ns) for p in ROOT.iterdir()
+                  if not (p.name.startswith("tappo_") and p.suffix in (".log", ".json", ".jsonl", ".html")))
 
 
 before_files = listing()

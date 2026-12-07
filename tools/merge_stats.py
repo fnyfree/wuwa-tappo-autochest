@@ -7,6 +7,7 @@
 
 输入是 python tappo.py export 生成的 tappo_export.json。它们来自别人，是**不可信输入**：
 odds.check_export 只认有限几个键里的非负整数，多一个键、数字对不上总数，整份拒收，并说明是哪里不对。
+（可有可无的只有 uid_hint：提交的人自愿带的「UID 记号」，只进名单、不参与计算。）
 同一个贡献者的多份导出只算最新的一份，不会重复累计。只读输入文件，别的什么都不碰。
 
 数字真假没法验证：谁都可以手写一份导出。所以每一份算没算进去、为什么没算，都逐个打印出来，
@@ -68,13 +69,15 @@ def main(argv):
             kept.append((f, export))
     latest = odds.pick_latest([e for _, e in kept])
     merged = odds.sum_exports(latest)
+    merged["members"] = odds.members(latest)         # 带 UID 记号的贡献者名单（和服务器回的汇总一个结构）
     print(f"文件 {len(files)} 份：合格 {len(kept)} 份，拒收 {rejected} 份，"
           f"来自 {merged['contributors']} 位贡献者（同一个人的多份只算最新的一份）")
     for f, e in sorted(kept, key=lambda k: (k[1]["contributor"], k[0].name)):
         stale = latest[e["contributor"]] is not e
         print(f"  {e['contributor'][:8]}  {e['generated']}  {e['recorded']:>8,} 箱  {f.name}"
+              + (f"  UID 记号 {odds.mask_hint(e['uid_hint'])}" if e.get("uid_hint") else "")
               + ("   ← 这个人有更全的一份，这份不计" if stale else ""))
-    for line in odds.text_lines(merged) + odds.month_lines(merged):
+    for line in odds.text_lines(merged) + odds.month_lines(merged) + odds.member_lines(merged):
         print(line)
     if out_path:
         out_path.write_text(json.dumps(merged, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")

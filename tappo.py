@@ -7,9 +7,12 @@
     python tappo.py status              只读体检，有问题会直接给出对应的处理命令
     python tappo.py log [-n 行数] [-f]  看日志（-f 持续跟踪，Ctrl+C 退出）
     python tappo.py stats [天数]         每天开了多少箱、周期踩得准不准
-    python tappo.py report               生成开箱战报网页（每天开了什么）并用浏览器打开
+    python tappo.py report               生成开箱战报网页（每天开了什么）并用浏览器打开；物品图片各取一次存进本地
+                                         （只有取图这一步联网，加 --no-download 可以不要；
+                                          代理很慢的话加 --direct 直连）
     python tappo.py export [--stdout]    去敏导出爆率统计（只有汇总数字，可以公开）
-    python tappo.py submit [--dry-run]   把去敏导出提交到社区服务器（整个工具里只有这个和 community 联网）
+    python tappo.py submit [--uid UID]   把去敏导出提交到社区服务器（整个工具里只有这个和 community 联网）；
+                                         可选带 UID 记号（首两位 + 末三位），不带也完全可以
     python tappo.py community            看大家合在一起的总概率（只下载）
     python tappo.py config [set|unset]  查看 / 修改 config.json
     python tappo.py update              Tappo 官方更新卡住时一键完成（需要点一次 UAC）
@@ -19,6 +22,7 @@
 """
 import argparse
 import ctypes
+import getpass
 import json
 import os
 import re
@@ -36,7 +40,7 @@ if os.name != "nt":
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-__version__ = "1.4.0"
+__version__ = "1.5.0"
 TASK_NAME = "WuwaTappoAutoChest"
 # RUNASINVOKER 兼容性标志：WuwaTappo.exe 的清单要求管理员权限，提权启动会丢掉调试端口、守护也管不了它。
 # 这个标志让它按普通权限启动。这是本工具对系统的两处改动之一（另一处是开机自启任务）
@@ -509,10 +513,46 @@ def cmd_config(args):
     return 1 if err else 0
 
 
+def _cache_images(images, registry, direct=False):
+    """python tappo.py report 的第一步：把战报要用的物品图片各取一次，存进本目录的 tappo_images/。
+    整个工具里会联网的只有这里和 submit / community。取之前先把话说明白；取不到也不影响战报"""
+    urls, skipped = images.sources(registry)
+    if skipped:
+        warn(f"物品表里有 {sum(skipped.values())} 个图片地址不是官方图片服务器上的位图，没有取。")
+    if not urls:
+        return
+    missing = sum(1 for u in urls if images.cached_path(u) is None)
+    info(f"物品图片缓存：战报要用 {len(urls)} 张图，本目录的 tappo_images/ 里已经有 {len(urls) - missing} 张。")
+    if not missing:
+        info("     都齐了，这次不用联网。")
+        return
+    info(f"     缺的 {missing} 张要从官方图片服务器（{'、'.join(images.hosts(urls))}）各取一次，之后只读本地："
+         "只取图片本身，不带 cookie 和账号信息，一张一张地取。不想要这一步：加 --no-download。")
+    info("     第一次要把用到的图都取一遍，可能要等几分钟（之后只补新开出的）。"
+         + ("这次不经系统代理，直接连。" if direct else "按系统的代理设置走；代理很慢的话可以加 --direct 直连。"))
+    try:
+        result = images.sync(registry, direct=direct,
+                             progress=lambda done, total: info(f"     取图片 {done}/{total}")
+                             if done == total or done % 10 == 0 else None)
+    except OSError as e:
+        warn(f"图片缓存没建起来（{e}）：战报照常生成，图片用网上的地址。")
+        return
+    if result["failed"]:
+        warn(f"     有 {result['failed']} 张没取到（{'；'.join(f'{n} 张：{why}' for why, n in result['errors'].items())}）："
+             "战报里这些图照旧用网上的地址，下次运行会再试。")
+    if result["rest"]:
+        info(f"     还有 {result['rest']} 张这次没轮到：再运行一次接着取。")
+
+
 def cmd_report(args):
-    """生成开箱战报（一个离线网页），默认顺手用浏览器打开"""
+    """生成开箱战报（一个离线网页），默认顺手用浏览器打开。物品图片先存进本地缓存（只有这一步联网，见 images.py）"""
+    import images
     import report
-    path, data = report.generate()
+    import rewards
+    registry = rewards.load_registry()
+    if not args.no_download:
+        _cache_images(images, registry, args.direct)
+    path, data = report.generate(registry=registry)
     ok(f"战报已生成：{path}")
     if data["has_data"]:
         total, today = data["total"], data["today"]
@@ -531,8 +571,9 @@ def cmd_report(args):
     return 0
 
 
-def _build_export():
-    """按现在的开箱记录生成去敏导出 → (导出内容, 小计)。第一次导出时生成贡献者编号并记进物品表"""
+def _build_export(uid_hint=None):
+    """按现在的开箱记录生成去敏导出 → (导出内容, 小计)。第一次导出时生成贡献者编号并记进物品表。
+    uid_hint（可选）：合格的 UID 记号才会出现在导出里"""
     import odds
     import rewards
     try:
@@ -540,7 +581,7 @@ def _build_export():
     except OSError as e:
         fail(f"物品表写不进去，没法保存贡献者编号：{e}")
     t = odds.tally(rewards.load_history(), rewards.load_registry())
-    return odds.export_from_tally(t, contributor, __version__), t
+    return odds.export_from_tally(t, contributor, __version__, uid_hint=uid_hint), t
 
 
 def cmd_export(args):
@@ -582,21 +623,56 @@ def _community_url(args):
     return url
 
 
+def _ask_uid():
+    """问一句要不要带 UID 记号：输入完整的游戏 UID（屏幕上不回显）→ 记号；直接回车 → None。
+    输入的东西只交给 odds.uid_hint_of 取首两位和末三位：完整的 UID 不留、不显示"""
+    import odds
+    info("UID 记号是可选的：带上后，你游戏 UID 的首两位和末三位会出现在公开的贡献者名单里，"
+         "完整的 UID 不保存、不发送。不想带就直接回车。")
+    try:
+        typed = getpass.getpass("游戏 UID（不回显；直接回车 = 不带）：")
+    except (EOFError, OSError):
+        typed = ""
+    hint = odds.uid_hint_of(typed)
+    if typed.strip() and hint is None:
+        warn(f"这个 UID 不合要求（至少 {odds.UID_MIN_DIGITS} 位数字）：这次不带记号。")
+    return hint
+
+
+def _uid_hint(args):
+    """这次提交带不带 UID 记号 → 记号或 None。--uid 给了就用它（不合格直接报错）；
+    -y（不询问）又没给 --uid 的不带；其余情况、而且终端能交互时问一句"""
+    import odds
+    if args.uid:
+        hint = odds.uid_hint_of(args.uid)
+        if hint is None:
+            fail(f"--uid 后面要是至少 {odds.UID_MIN_DIGITS} 位的数字（只取首两位和末三位）。")
+        return hint
+    if args.yes or args.dry_run or not sys.stdin.isatty():
+        return None
+    return _ask_uid()
+
+
 def cmd_submit(args):
-    """把去敏导出发到社区服务器：先把要发的东西原样摆出来，问一句才发"""
+    """把去敏导出发到社区服务器：先定下要不要带 UID 记号，再把要发的东西原样摆出来，问一句才发"""
     import community
     import odds
     url = _community_url(args)
-    export, _ = _build_export()
+    hint = _uid_hint(args)
+    export, _ = _build_export(hint)
     info(f"要把这份去敏数据提交到社区服务器：\n\n  地址  {url}\n")
     info(json.dumps(export, ensure_ascii=False, indent=1))
-    info("\n以上就是要发送的全部内容：只有汇总后的整数和一个随机的贡献者编号——没有账号、昵称、物品名、"
-         "时间戳、路径。但服务器看得到你当前的 IP 地址和提交时间（任何联网都有这一条）。")
+    info("\n以上就是要发送的全部内容：只有汇总后的整数、一个随机的贡献者编号"
+         + (f"，和你选择带上的 UID 记号（{odds.mask_hint(export['uid_hint'])}，会出现在公开的贡献者名单里）"
+            if export.get("uid_hint") else "")
+         + "——没有账号、昵称、物品名、时间戳、路径。"
+         "\n但服务器看得到你当前的 IP 地址和提交时间（任何联网都有这一条）。")
     info("同一个贡献者编号只算最新的一份：再提交会覆盖你上一次的。")
     if not export["recorded"]:
         warn("还没有认出内容的开箱：这份全是 0，提交了也不会改变总概率。")
     if args.dry_run:
-        info("\n--dry-run：只显示，没有发送任何东西。")
+        info("\n--dry-run：只显示，没有发送任何东西。"
+             + ("" if export.get("uid_hint") else " 想看看带 UID 记号的样子：加 --uid 游戏 UID。"))
         return 0
     if not args.yes:
         try:
@@ -628,7 +704,18 @@ def cmd_community(args):
     info(f"大家的总概率：{merged['contributors']} 位贡献者，{merged['total']:,} 箱认出内容的开箱。\n")
     for line in community.text_lines(merged):
         info(line)
-    info("\n把自己的数据也算进去：python tappo.py submit（或双击「提交爆率数据.bat」）。")
+    info(f"\n把自己的数据也算进去：python tappo.py submit（或双击「提交爆率数据.bat」）。")
+    info(f"可以贴进 README / 帖子的图片：{community.image_url(url)}")
+    if args.save_image:
+        try:
+            image = community.fetch_image(url, agent=f"wuwa-tappo-autochest/{__version__}")
+        except community.CommunityError as e:
+            fail(str(e))
+        try:
+            Path(args.save_image).write_text(image, encoding="utf-8", newline="\n")
+        except OSError as e:
+            fail(f"图片写不进去：{e}")
+        ok(f"图片已存到 {args.save_image}")
     return 0
 
 
@@ -692,19 +779,24 @@ def main(argv=None):
     p = sub.add_parser("stats", help="统计每天的开箱情况")
     p.add_argument("days", type=int, nargs="?", default=7, metavar="天数", help="最近多少天（默认 7）")
     p.set_defaults(func=cmd_stats)
-    p = sub.add_parser("report", help="生成开箱战报网页（每天开了什么），并用浏览器打开")
+    p = sub.add_parser("report", help="生成开箱战报网页（每天开了什么），并用浏览器打开；物品图片各取一次存进本地缓存")
     p.add_argument("--no-open", action="store_true", help="只生成，不打开浏览器")
+    p.add_argument("--no-download", action="store_true", help="不联网：物品图片只用本地已经存下的（没有的用网上的地址）")
+    p.add_argument("--direct", action="store_true", help="取物品图片时不经系统代理，直接连官方图片服务器（默认按系统的代理设置走）")
     p.set_defaults(func=cmd_report)
     p = sub.add_parser("export", help="去敏导出爆率统计（只有汇总数字，可以公开）")
     p.add_argument("--stdout", action="store_true", help="只打印 JSON，不写文件")
     p.set_defaults(func=cmd_export)
     p = sub.add_parser("submit", help="把去敏导出提交到社区服务器（会联网；先显示要发什么，问一句才发）")
     p.add_argument("--dry-run", action="store_true", help="只显示要发送的内容，不发")
-    p.add_argument("-y", "--yes", action="store_true", help="不再询问，直接提交")
+    p.add_argument("-y", "--yes", action="store_true", help="不再询问，直接提交（这样不会带 UID 记号，除非给了 --uid）")
+    p.add_argument("--uid", metavar="UID", help="带上 UID 记号：只取游戏 UID 的首两位和末三位。不推荐写在命令行里（会留在历史记录里），"
+                                                "交互运行时不加这个参数会问一句")
     p.add_argument("--to", metavar="地址", help="提交到哪个地址（默认是社区服务器，见 README）")
     p.set_defaults(func=cmd_submit)
     p = sub.add_parser("community", help="看大家合在一起的总概率（会联网，只下载）")
     p.add_argument("--to", metavar="地址", help="从哪个地址取（默认是社区服务器）")
+    p.add_argument("--save-image", metavar="文件", help="把服务器出的图片（SVG）另存一份到本地")
     p.set_defaults(func=cmd_community)
     p = sub.add_parser("config", help="查看 / 修改 config.json")
     p.add_argument("action", nargs="?", choices=["set", "unset"], help="set 需要再跟「键 值」，unset 跟「键」")

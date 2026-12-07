@@ -30,7 +30,9 @@ REG = _tmp / "items.json"
 
 
 def listing():
-    return sorted((p.name, p.stat().st_size, p.stat().st_mtime_ns) for p in ROOT.iterdir())
+    """项目目录里的文件（名字、大小、修改时间）。守护一直在写的运行数据不算：日志、开箱记录、物品表、战报、状态文件"""
+    return sorted((p.name, p.stat().st_size, p.stat().st_mtime_ns) for p in ROOT.iterdir()
+                  if not (p.name.startswith("tappo_") and p.suffix in (".log", ".json", ".jsonl", ".html")))
 
 
 before_files = listing()
@@ -260,6 +262,27 @@ check("E2e 一箱都没记录：导出是全 0 的合法文件，不报错",
       tiny["recorded"] == 0 and tiny["rarity"] == {} and tiny["by_month"] == {} and tiny["by_type"] == {}
       and tiny["by_side"] == {"left": {}, "right": {}})
 
+# ============================ U. 可选的 UID 记号 ============================
+check("U1 uid_hint_of：只取首两位 + 末三位（中间的空格不要）；全角数字、带字母、不足 8 位（中间藏不住 3 位）、不是字符串 → None",
+      odds.uid_hint_of("123456789") == "12789" and odds.uid_hint_of(" 10 0000 678 ") == "10678"
+      and odds.uid_hint_of("1234567890") == "12890" and odds.uid_hint_of("12345678") == "12678"
+      and odds.uid_hint_of("１２３４５６７８９") is None and odds.uid_hint_of("1234567a9") is None
+      and odds.uid_hint_of("1234567") is None and odds.uid_hint_of("12 34 56 7") is None
+      and odds.uid_hint_of("") is None and odds.uid_hint_of("  ") is None and odds.uid_hint_of(None) is None
+      and odds.uid_hint_of(123456789) is None and odds.UID_MIN_DIGITS == 8)
+no_hint = odds.export_from_tally(odds.tally([], None), cid, "1.5.0", today=datetime(2026, 12, 7))
+with_hint = odds.export_from_tally(odds.tally([], None), cid, "1.5.0", today=datetime(2026, 12, 7), uid_hint="12889")
+check("U2 带记号的导出：只多一个 uid_hint 键（排在最后），其余 11 个键和不带时完全一样；"
+      "记号没给 / 不合格（位数不对、全角、不是字符串）→ 没有这个键",
+      list(with_hint) == list(odds.EXPORT_KEYS) + ["uid_hint"] and with_hint["uid_hint"] == "12889"
+      and {k: v for k, v in with_hint.items() if k != "uid_hint"} == no_hint
+      and list(no_hint) == list(odds.EXPORT_KEYS)
+      and all("uid_hint" not in odds.export_from_tally(odds.tally([], None), cid, "1.5.0", today=datetime(2026, 12, 7), uid_hint=bad)
+              for bad in (None, "", "1234", "123456", "１２３４５", 12345, True)))
+check("U2b mask_hint：12****889 这样的写法（只是提醒中间藏了位数）；不合格的记号 → 空串",
+      odds.mask_hint("12889") == "12****889" and odds.mask_hint("00000") == "00****000"
+      and odds.mask_hint("1234") == "" and odds.mask_hint(None) == "")
+
 # ============================ E. 贡献者编号 ============================
 def _raises(exc, fn, *args):
     try:
@@ -376,6 +399,18 @@ ok = ok and odds.validate_export(obj) is not None
 obj["tool"] = "别的工具 v1 <script>"
 ok = ok and odds.validate_export(obj) is None                                   # tool 字段不许乱写
 check("V3 合法的缺省（没报重复、某一侧 0 箱）不会被误拒；tool 字段里有尖括号/脚本 → 拒收", ok)
+BAD_HINT = "uid_hint 不是 5 个数字"
+check("V5 可选的 uid_hint：合格的通过（规范化后保留记号）；4 位 / 6 位 / 全角数字 / 混了字母 / 带空格 / 空串 / 是数字 / 是布尔 → 拒收，原因不回显内容",
+      odds.check_export(dict(exp, uid_hint="12889")) == (dict(clean, uid_hint="12889"), None)
+      and odds.check_export(dict(tiny, uid_hint="00000"))[1] is None
+      and all(odds.check_export(dict(exp, uid_hint=v)) == (None, BAD_HINT)
+              for v in ("1234", "123456", "１２３４５", "1234５", "12a45", "1234 ", "", "12 34", 12345, True))
+      and "123456" not in odds.check_export(dict(exp, uid_hint="123456"))[1])
+check("V5b uid_hint 之外的多余键照旧算夹带；缺了必填键也照旧拒收；数字对不上时先报数字的毛病（记号排在最后查）",
+      odds.check_export(dict(exp, uid_hint="12889", nickname="x")) == (None, "顶层的键和约定不一致（多了或少了）")
+      and odds.check_export({k: v for k, v in dict(exp, uid_hint="12889").items() if k != "by_side"})[1]
+      == "顶层的键和约定不一致（多了或少了）"
+      and odds.check_export(dict(exp, uid_hint="1234", recorded=exp["recorded"] + 1))[1] == "rarity 的箱数合计和 recorded 对不上")
 
 # ============================ M. 合并 ============================
 def make(cid, day, recs, unidentified=0):
@@ -425,6 +460,20 @@ whole = odds.tally(records, REGISTRY)
 same = all(merged[k] == whole[k] for k in ("total", "unidentified", "rarity", "type", "side", "new", "duplicate", "month"))
 check("M2 三个人各交一份导出 → 合并结果 == 把三个人的原始记录放在一起直接数（每一块都相同）",
       rejected == 0 and merged["contributors"] == 3 and same and len(parts) == 3)
+H1, H_B, H_C = dict(A2, uid_hint="12889"), dict(B, uid_hint="10678"), dict(make(C_ID, "2026-12-05", {"common": 4}), uid_hint="12889")
+latest = odds.pick_latest([A1, H1, H_B, H_C])
+marked = odds.members(latest)
+check("M3 带记号的导出照常合并（记号不参与任何计算）；members()：只列带记号的人，箱数多的在前、一样多按记号排；"
+      "两个人记号一样也各算一位（记号不用来去重）；不带记号的不出现；没有人就返回空列表",
+      odds.merge_exports([H1, H_B, H_C])[0] == odds.merge_exports([A2, B, make(C_ID, "2026-12-05", {"common": 4})])[0]
+      and marked == [{"uid_hint": "12889", "recorded": 30}, {"uid_hint": "10678", "recorded": 10}, {"uid_hint": "12889", "recorded": 4}]
+      and len(odds.pick_latest([H1, H_C])) == 2 and odds.members({}) == [] and odds.members(odds.pick_latest([A1, B])) == []
+      and odds.members(odds.pick_latest([dict(A1, uid_hint="1234")])) == [])       # 不合格的记号进不了名单
+crowd = {f"{i:016x}": dict(make(f"{i:016x}", "2026-12-07", {"common": i % 50 + 1}), uid_hint=f"{i:05d}") for i in range(2500)}
+crowd_list = odds.members(crowd)
+check("M3b 名单最多 MAX_MEMBERS 位：留下的都是箱数多的，顺序照旧", odds.MAX_MEMBERS == 2000 and len(crowd_list) == 2000
+      and min(m["recorded"] for m in crowd_list) == 11 and crowd_list[0]["recorded"] == 50
+      and crowd_list == sorted(crowd_list, key=lambda m: (-m["recorded"], m["uid_hint"])))
 
 # ============================ X. 文本输出 ============================
 def cells(text):
@@ -468,13 +517,43 @@ check("X1e pad 按显示宽度对齐：汉字（和全角的「・」）两格�
       and odds.pad("金（史诗）", 12) == "金（史诗）  " and odds.pad("・", 4) == "・  " and odds.pad("–", 4) == "–   "
       and unicodedata.east_asian_width("–") == "A")
 
+# ============================ X. 名单的文本 ============================
+marked_merged = dict(odds.sum_exports(latest), members=marked)
+marked_lines = odds.member_lines(marked_merged)
+check("X1f 名单的文本：空行 + 一行表头 + 每人一行（序号、12****889 式的记号、右对齐的箱数）；"
+      "没有名单就不输出；里面没有宽度看环境的字符",
+      marked_lines[0] == "" and marked_lines[1].startswith("带 UID 记号的贡献者") and "真假无法验证" in marked_lines[1]
+      and marked_lines[2:] == [f"  {i:>3}  {m}  {n:>2,} 箱" for i, (m, n) in enumerate([("12****889", 30), ("10****678", 10), ("12****889", 4)], 1)]
+      and odds.member_lines(odds.sum_exports(latest)) == [] and odds.member_lines(dict(marked_merged, members=[])) == []
+      and not any(unicodedata.east_asian_width(ch) == "A" for l in marked_lines for ch in l))
+long_list = odds.member_lines(dict(marked_merged, members=crowd_list))
+check("X1g 名单超过 MEMBER_SHOW 位：只列前这么多位，最后一行报其余人数",
+      odds.MEMBER_SHOW == 20 and long_list[:2] == marked_lines[:2] and len(long_list) == 2 + 20 + 1
+      and long_list[-1] == f"       另有 {len(crowd_list) - 20} 位没有列出" and crowd_list[19]["uid_hint"][-3:] in long_list[21]
+      and all(row["uid_hint"] not in "".join(long_list) for row in crowd_list))        # 名单里只出现打星的记号
+marked_md = odds.markdown(marked_merged)
+marked_text = "\n".join(marked_md)
+plain_text = "\n".join(odds.markdown(odds.sum_exports(latest)))
+check("X1h Markdown：名单单独一节（序号 / UID 记号 / 箱数 三列，记号是打星的写法，原始记号不出现），排在最后；没有名单就没有这一节",
+      "**带 UID 记号的贡献者**" in marked_text and "| # | UID 记号 | 箱数 |" in marked_md and marked_md[-3] == "| 1 | 12****889 | 30 |"
+      and marked_md[-2:] == ["| 2 | 10****678 | 10 |", "| 3 | 12****889 | 4 |"]
+      and "12889" not in marked_text and "10678" not in marked_text
+      and all(l.count("|") == 4 for l in marked_md if "****" in l)
+      and marked_text.index("**带 UID 记号的贡献者**") > marked_text.index("**按月份**")
+      and "带 UID 记号的贡献者" not in plain_text and "****" not in plain_text)
+crowd_md = odds.markdown(dict(marked_merged, members=crowd_list))
+check("X1h2 Markdown 的名单最多列 MEMBER_SHOW_MD 位，其余的报人数",
+      odds.MEMBER_SHOW_MD == 200 and sum("****" in l for l in crowd_md) == 200
+      and crowd_md[-1] == f"|  | 另有 {len(crowd_list) - 200} 位 |  |" and crowd_md[-2] == "| 200 | " + odds.mask_hint(crowd_list[199]["uid_hint"])
+      + f" | {crowd_list[199]['recorded']:,} |")
+
 # ============================ C. 合并工具的命令行 ============================
 box = _tmp / "submissions"
 box.mkdir()
 # 这个进程用的是真实的合理范围（日期不早于 2026-12-07）：所以这几份都写成 12 月 7 日
 CLI_NEW = make(A_ID, "2026-12-07", {"epic": 3, "rare": 6, "common": 21}, unidentified=4)
 CLI_OLD = make(A_ID, "2026-12-07", {"epic": 1, "rare": 2, "common": 7})        # 同一天、箱数更少的那一份
-CLI_B = make(B_ID, "2026-12-07", {"rare": 5, "uncommon": 5})
+CLI_B = dict(make(B_ID, "2026-12-07", {"rare": 5, "uncommon": 5}), uid_hint="10678")     # 这一位带了 UID 记号
 for i, obj in enumerate([CLI_NEW, CLI_B, {"nickname": "夹带"}, CLI_OLD]):
     (box / f"{i}.json").write_text(json.dumps(obj), encoding="utf-8")
 (box / "broken.json").write_text("{not json", encoding="utf-8")
@@ -486,15 +565,22 @@ r = subprocess.run([sys.executable, TOOL, str(box), "--out", str(_tmp / "merged.
                    capture_output=True, timeout=120, env=env)
 out = r.stdout.decode("utf-8", errors="replace")
 md_file = (_tmp / "summary.md").read_text(encoding="utf-8")
+merged_file = json.loads((_tmp / "merged.json").read_text(encoding="utf-8"))
 check("C1 merge_stats.py：读目录里的 .json——合格 3 份、拒收 3 份（并逐个说明原因），同一个人的旧版本标明不计；打印汇总，写出合并结果和表格",
       r.returncode == 0 and "文件 6 份：合格 3 份，拒收 3 份，来自 2 位贡献者" in out
       and "拒收  2.json：顶层的键和约定不一致" in out and "拒收  broken.json：读不了，或不是合法的 JSON" in out
       and "拒收  deep.json：读不了，或不是合法的 JSON" in out
-      and "01234567  2026-12-07        30 箱  0.json" in out and "fedcba98  2026-12-07        10 箱  1.json" in out
+      and "01234567  2026-12-07        30 箱  0.json" in out and "fedcba98  2026-12-07        10 箱  1.json  UID 记号 10****678" in out
       and "3.json   ← 这个人有更全的一份，这份不计" in out
-      and "金（史诗）" in out and json.loads((_tmp / "merged.json").read_text(encoding="utf-8"))["total"] == 40
-      and "| 金（史诗） |" in md_file and "来自 2 位贡献者的 40 箱" in md_file
-      and set(json.loads((_tmp / "merged.json").read_text(encoding="utf-8"))) <= set(odds.tally([], {})) | {"contributors"})
+      and "金（史诗）" in out and merged_file["total"] == 40
+      and "| 金（史诗）" in md_file and "来自 2 位贡献者的 40 箱" in md_file
+      and set(merged_file) <= set(odds.tally([], {})) | {"contributors", "members"}
+      and odds.check_merged(merged_file)[1] is None)
+check("C1c 带 UID 记号的贡献者：命令行里列出来（打星的记号），合并结果里带 members，表格文件里有这一节；原始记号不出现在任何输出里",
+      "带 UID 记号的贡献者" in out and "    1  10****678  10 箱" in out.split("合并后的数字已写到")[0]
+      and merged_file["members"] == [{"uid_hint": "10678", "recorded": 10}]
+      and "| # | UID 记号 | 箱数 |" in md_file and md_file.rstrip("\n").endswith("| 1 | 10****678 | 10 |")
+      and "10678" not in out and "10678" not in md_file)
 r = subprocess.run([sys.executable, TOOL], capture_output=True, timeout=60, env=env)
 r2 = subprocess.run([sys.executable, TOOL, str(_tmp / "nope.json")], capture_output=True, timeout=60, env=env)
 r3 = subprocess.run([sys.executable, TOOL, "--wat"], capture_output=True, timeout=60, env=env)

@@ -2,8 +2,9 @@
 """开箱战报：把开箱记录汇成一张网页。
 
 不起服务器、不加载任何第三方资源：生成的是一个离线的 HTML 文件（tappo_report.html），
-双击或 python tappo.py report 就能看。唯一的联网内容是物品图片——直接用官方资源服务器
-上的地址，断网时只是不显示图片。
+双击或 python tappo.py report 就能看。页面里唯一来自网上的内容是物品图片——用官方资源服务器上的地址；
+python tappo.py report 会把这些图片各取一次存进本目录的 tappo_images/（见 images.py），
+存下的就改用本地文件：之后看战报不联网，官方服务器上也少一批请求。生成网页本身从不联网（守护刷新它时也一样）。
 
 数据来源：
   tappo_history.jsonl    每次开箱开了什么（rewards.record_opening 写的）
@@ -18,6 +19,7 @@ import re
 from datetime import datetime, timedelta
 from pathlib import Path
 
+import images
 import odds
 import rewards
 
@@ -116,8 +118,9 @@ def log_counts(days, log_file=None):
     return out
 
 
-def build(history, registry, counts, now=None, days=DAYS, bag=None):
-    """把开箱记录、物品表、日志计数汇成一份可以直接画的数据；bag 是 rewards.load_bag 的结果（可以没有）"""
+def build(history, registry, counts, now=None, days=DAYS, bag=None, local=None):
+    """把开箱记录、物品表、日志计数汇成一份可以直接画的数据；bag 是 rewards.load_bag 的结果（可以没有）；
+    local 是 local_images() 的结果（{网上的地址: 缓存里的相对地址}，可以没有）"""
     today = now or datetime.now()
     start = (today - timedelta(days=days - 1)).date()
     days_list = [start + timedelta(days=i) for i in range(days)]
@@ -195,7 +198,7 @@ def build(history, registry, counts, now=None, days=DAYS, bag=None):
     return {
         "now": today, "days": days_list, "per_day": per_day, "total": total, "items": ordered,
         "distinct": len(agg), "today": per_day[-1], "timeline": timeline, "alias": alias, "items_map": items,
-        "odds": odds_total, "bag": bag,
+        "odds": odds_total, "bag": bag, "local_images": local or {},
         "has_data": bool(history) or any(c["total"] for c in per_day),
     }
 
@@ -273,23 +276,24 @@ footer {color:var(--muted); font-size:12.5px; margin-top:44px; line-height:1.8;}
 """
 
 
-def _img(src):
-    """物品图片：地址来自官方资源服务器。加载失败就不占地方（断网、地址过期）"""
+def _img(src, local=None):
+    """物品图片：缓存里有就用本地的文件（不联网），没有就用官方资源服务器上的地址。
+    加载失败就不占地方（文件被删了、断网、地址过期）"""
     if not src:
         return ""
-    return (f'<img src="{esc(src)}" alt="" loading="lazy" referrerpolicy="no-referrer" '
+    return (f'<img src="{esc(local or src)}" alt="" loading="lazy" referrerpolicy="no-referrer" '
             'onerror="this.classList.add(\'off\')">')
     # 标签本身没有 class，onerror 里加的 off 靠 .chip img.off / .item img.off 生效
 
 
-def _chip(entry):
+def _chip(entry, local):
     info = entry["item"]["info"]
     rarity = rarity_of(info)
     new = entry["new"] > 0
     tip = "・".join(x for x in (rewards.TYPE_LABELS.get(info.get("type")), rewards.RARITY_LABELS.get(rarity),
                                 "新增" if new else "重复收集") if x)
     return (f'<span class="chip{(" new" if new else "") + (" r-" + rarity if rarity else "")}" title="{esc(tip)}">'
-            f'{_img(info.get("image"))}{esc(entry["item"]["label"])} <b>×{entry["count"]}</b></span>')
+            f'{_img(info.get("image"), local.get(info.get("image")))}{esc(entry["item"]["label"])} <b>×{entry["count"]}</b></span>')
 
 
 def _segments(cell):
@@ -462,6 +466,7 @@ def _bag_section(bag):
 
 def render(data):
     total, per_day, today = data["total"], data["per_day"], data["today"]
+    local = data.get("local_images") or {}          # {网上的地址: 缓存里的相对地址}
     start, end = per_day[0]["date"], per_day[-1]["date"]
     out = ['<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">',
            '<meta name="viewport" content="width=device-width,initial-scale=1">',
@@ -518,10 +523,10 @@ def render(data):
         elif not c["items"]:
             cell_items = '<span class="sub">开了，但没认出内容</span>'
         else:
-            cell_items = f'<div class="chips">{"".join(_chip(e) for e in shown)}'
+            cell_items = f'<div class="chips">{"".join(_chip(e, local) for e in shown)}'
             if more:
                 cell_items += (f'<details><summary>还有 {len(more)} 种</summary>'
-                               f'<div class="chips" style="margin:6px 0 2px">{"".join(_chip(e) for e in more)}</div></details>')
+                               f'<div class="chips" style="margin:6px 0 2px">{"".join(_chip(e, local) for e in more)}</div></details>')
             cell_items += '</div>'
         new_txt = "，新增 " + str(c["new"]) if c["new"] else ""
         row_cls = ' class="today"' if c["date"] == today["date"] else ""
@@ -539,7 +544,7 @@ def render(data):
             rarity = rarity_of(info)
             sub = "・".join(x for x in (rewards.TYPE_LABELS.get(info.get("type")), rewards.RARITY_LABELS.get(rarity)) if x)
             badge = '<span class="badge new">新</span>' if g["new"] else ""
-            out.append(f'<div class="item{" r-" + rarity if rarity else ""}"><div class="thumb">{_img(info.get("image"))}</div>'
+            out.append(f'<div class="item{" r-" + rarity if rarity else ""}"><div class="thumb">{_img(info.get("image"), local.get(info.get("image")))}</div>'
                        f'<div><div class="name">{esc(g["item"]["label"])}{badge}</div>'
                        f'<div class="sub">{esc(sub) or "还没认出类型"}</div>'
                        f'<div class="num">开出 {g["count"]} 次{("，其中新增 " + str(g["new"]) + " 次") if g["new"] else ""}'
@@ -557,7 +562,7 @@ def render(data):
         tag = "新增" if r.get("new") is True else ("重复" if r.get("new") is False else "")
         out_line = (f'<li><span class="t">{datetime.fromtimestamp(r["ts"]):%m-%d %H:%M}</span>'
                     f'<span class="side">{"左" if r["side"] == "left" else "右"}</span>'
-                    f'<span class="chip r-{rarity}">{_img(info.get("image"))}{esc(info.get("name") or key or "没认出内容")}'
+                    f'<span class="chip r-{rarity}">{_img(info.get("image"), local.get(info.get("image")))}{esc(info.get("name") or key or "没认出内容")}'
                     + (f' <b>{tag}</b>' if tag else "") + '</span></li>')
         rows.append(out_line)
     out.append(f'<ol class="timeline">{"".join(rows)}</ol>' if rows else '<div class="empty">还没有记录。</div>')
@@ -567,7 +572,8 @@ def render(data):
     out.append('<footer>数据来自本机的守护：开了几箱取自守护日志，开出的是什么取自开箱记录（tappo_history.jsonl）。')
     if first:
         out.append(f'记录功能自 {datetime.fromtimestamp(first):%Y-%m-%d %H:%M} 起生效，在那之前只有数量、没有内容。')
-    out.append('<br>物品图片是官方资源服务器上的地址，断网时不显示。本页是一个离线文件：没有服务器、不加载任何第三方'
+    out.append('<br>物品图片来自官方资源服务器：python tappo.py report 会把它们各取一次存进本目录的 tappo_images/，'
+               '之后看战报不再联网；还没存下的仍然用网上的地址，断网时不显示。本页是一个离线文件：没有服务器、不加载任何第三方'
                '脚本。背包快照取自页面自己刷新的背包列表（tappo_bag.json），只在本机的这张网页里用。'
                '想看最新的：刷新即可（守护每次开箱后会自动更新这个文件），或者双击「查看战报.bat」。</footer>')
     out.append('</main></body></html>')
@@ -577,8 +583,21 @@ def render(data):
 # ---------------------------------------------------------------------------
 # 对外
 # ---------------------------------------------------------------------------
-def generate(path=None, now=None, days=DAYS, history=None, registry=None, log_file=None, bag_file=None):
-    """生成战报网页，返回 (路径, 汇总数据)。数据文件读不了也不报错，页面照出（只是内容少）"""
+def local_images(registry, image_dir=None, html_dir=None):
+    """{网上的图片地址: 缓存里的相对地址}：只看缓存里已经有的文件（image_dir，默认 images.IMAGE_DIR），
+    相对地址是相对于网页所在的目录（html_dir）。不下载——守护刷新战报时走的也是这条路"""
+    image_dir = Path(image_dir if image_dir is not None else images.IMAGE_DIR)
+    try:
+        base = os.path.relpath(image_dir, html_dir or REPORT_FILE.parent).replace("\\", "/")
+    except ValueError:                                   # 网页和缓存不在同一个盘上：写不出相对地址，就用 file:/// 的绝对地址
+        base = image_dir.resolve().as_uri()
+    return {url: f"{base}/{path.name}" for url in images.sources(registry)[0]
+            if (path := images.cached_path(url, image_dir)) is not None}
+
+
+def generate(path=None, now=None, days=DAYS, history=None, registry=None, log_file=None, bag_file=None, image_dir=None):
+    """生成战报网页，返回 (路径, 汇总数据)。数据文件读不了也不报错，页面照出（只是内容少）。
+    物品图片：缓存里（image_dir，默认本目录的 tappo_images/）有的用本地文件，没有的用网上的地址；这里不下载"""
     path = Path(path) if path else REPORT_FILE
     today = now or datetime.now()
     start = (today - timedelta(days=days - 1)).date()
@@ -588,7 +607,8 @@ def generate(path=None, now=None, days=DAYS, history=None, registry=None, log_fi
     if registry is None:
         registry = rewards.load_registry()
     data = build(history, registry, log_counts(days_list, log_file), now=today, days=days,
-                 bag=rewards.load_bag(bag_file))
+                 bag=rewards.load_bag(bag_file),
+                 local=local_images(registry, image_dir, path.parent) if path.parent.exists() else {})
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(render(data), encoding="utf-8")
     os.replace(tmp, path)

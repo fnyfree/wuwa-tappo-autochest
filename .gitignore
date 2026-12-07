@@ -11,8 +11,11 @@ tappo_items.json
 tappo_report.html
 tappo_export.json
 tappo_bag.json
-# 社区服务器的地址（想换一台服务器时才需要建这个文件）
-community.json
+# 物品图片的本地缓存（python tappo.py report 从官方资源服务器各取一次）：是库洛的美术资源，不入库
+tappo_images/
+# 社区服务器的地址（想换一台服务器时才需要建这个文件）。只挡根目录这一个：
+# community/ 目录是 tools/community_snapshot.py 存的快照，是要入库给人看的
+/community.json
 
 # 服务端在本地装依赖时生成的目录
 server/tappo-odds/node_modules/

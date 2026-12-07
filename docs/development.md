@@ -22,10 +22,11 @@
   tappo.py（CLI，双击的 .bat 也调用它）                  │ Chrome DevTools 协议
     ├─ install / uninstall  ──▶ 注册表值 + 计划任务       │ ws://127.0.0.1:9223
     ├─ start / stop / restart ─▶ scripts\daemon.ps1     ▼
-    ├─ status / log / stats / report / export   WuwaTappo（Tauri + WebView2）
+    ├─ status / log / stats / export           WuwaTappo（Tauri + WebView2）
     ├─ submit / community ──▶ community.py ── HTTPS ──▶ 宠物页面 http://tauri.localhost/#/
+    ├─ report ──▶ report.py（物品图片只读本地缓存 tappo_images/；第一次经 images.py ─ HTTPS ─▶ 官方图片服务器）
     └─ update ──▶ scripts\apply_update*.ps1     │
-                                    server/tappo-odds（云函数，只在用户主动提交时才被连）
+                                    server/tappo-odds（云函数，只在用户主动运行命令时才被连）
                               每次开箱 ─▶ rewards.py（记下开了什么 + 背包快照）─▶ report.py（战报网页）
                                                                           │
                                     odds.py（纯计算：占比、置信区间、去敏导出、合并时的校验）
@@ -36,17 +37,19 @@
 | `tappo_autochest.py` | 守护本体。排程、开箱、攒字元、失败处理、单实例锁、看门狗。**只做和桌宠页面有关的事**，不碰注册表和计划任务，不联网 |
 | `cdp.py` | DevTools 协议客户端：找一个可用的回环地址、从调试端口上的多个页面里挑出宠物页、收发命令。自带一个标准库 WebSocket 实现 |
 | `rewards.py` | 开箱奖励：点击前后收集页面自己发出的那条开箱请求的响应（调试连接的 Network 域只在那一小段里开着）和奖励弹窗，查出物品中文名，把每次开箱追加到 `tappo_history.jsonl`，物品信息记在 `tappo_items.json`；开箱后把页面自己刷新背包的那条响应存成 `tappo_bag.json` |
-| `report.py` | 开箱战报：把开箱记录、物品表、背包快照和日志里的数量汇成一张离线网页 `tappo_report.html`。守护每次开箱后刷新它（文件已存在才刷新） |
+| `report.py` | 开箱战报：把开箱记录、物品表、背包快照和日志里的数量汇成一张离线网页 `tappo_report.html`。守护每次开箱后刷新它（文件已存在才刷新）。物品图片优先用 `images.py` 本地缓存里已有的文件 |
 | `odds.py` | 爆率统计：小计、Wilson 置信区间、去敏导出的构造、合并多份导出时的校验与相加、对"合并后的汇总"的校验。**纯计算**：不读文件、不联网、自己不写任何东西（贡献者编号是让 `rewards.save_registry` 写的） |
-| `community.py` | 社区总概率的客户端：`submit()` 把去敏导出 POST 到服务器，`fetch_totals()` 取回汇总。**整个工具里只有它联网**，而且只有 `tappo.py submit / community` 会用到它。只用标准库 |
+| `community.py` | 社区总概率的客户端：`submit()` 把去敏导出 POST 到服务器，`fetch_totals()` 取回汇总，`fetch_image()` 取回服务器出的图片（先过 `check_image()`）。**会联网的两个模块之一**（另一个是 `images.py`），而且只有 `tappo.py submit / community` 和快照工具会用到它。只用标准库 |
+| `images.py` | 物品图片的本地缓存：把战报用到的图片从官方图片服务器各取一次，存进本目录的 `tappo_images/`。只有 `tappo.py report` 会下载（`sync()`）；`report.py` 只调用不联网的 `sources()` / `cached_path()`。只用标准库 |
 | `tappo.py` | 命令行入口。读系统现状（只读）、写/删兼容性标志（它唯一自己写注册表的地方）、调用 `scripts/` |
-| `server/tappo-odds/` | 社区总概率的服务端：腾讯云开发 CloudBase 上的一枚 Event 云函数（云函数 V2，Node.js 24），挂在 HTTP 网关上，数据在环境里 PostgreSQL 的一张表（`schema.sql`）。不在本机运行，也不属于"零第三方依赖"的范围（它依赖 `@cloudbase/node-sdk` 4.x，部署时在云端安装）。`rules.js` 是 `odds.py` 校验与合并部分的 JS 版，有对拍测试 |
+| `server/tappo-odds/` | 社区总概率的服务端：腾讯云开发 CloudBase 上的一枚 Event 云函数（云函数 V2，Node.js 24），挂在 HTTP 网关上，数据在环境里 PostgreSQL 的一张表（`schema.sql`）。不在本机运行，也不属于"零第三方依赖"的范围（它依赖 `@cloudbase/node-sdk` 4.x，部署时在云端安装）。`rules.js` 是 `odds.py` 校验与合并部分的 JS 版，有对拍测试；`badge.js` 把汇总画成 SVG（纯函数） |
 | `scripts/common.ps1` | 找 `pythonw.exe`、找 `WuwaTappo.exe`、找/停本目录的守护 |
 | `scripts/daemon.ps1` | 计划任务的注册/删除、守护的启停。守护能通过任务启动就通过任务（这样任务计划的"失败自动重启"才管得到它） |
 | `scripts/start_tappo.ps1` | 带调试端口启动 Tappo。先检查兼容性标志，没有就拒绝（否则会弹 UAC 且带不上端口） |
 | `scripts/apply_update*.ps1` | 官方更新卡住时的修复，分非提权和提权两段 |
 | `tools/scan_bundle.py` | Tappo 更新后核对前端依赖（只读） |
 | `tools/merge_stats.py` | 把大家导出的 `tappo_export.json` 合起来算总概率：逐份校验、去重、相加。只读输入文件，只写命令行里指定的 `--out` / `--md` |
+| `tools/community_snapshot.py` | 把社区总概率存成快照（图片 + 数字 + 一页说明），放进 Git 仓库给人看。会联网（两个 GET），只写命令行里指定的目录；数字没变就不写 |
 
 ## 守护是怎么工作的
 
@@ -86,7 +89,7 @@
 | 攒字元 | store 的方法 `incrementLocalClickCount()` |
 | 奖励弹窗（战报用） | `.chest-reward-popup`：class 上的 `chest-reward-popup--<稀有度>` 和 `chest-reward-popup--<类型>`；`img.prize-image` 的 `src`（物品图片）；`.chest-reward-popup__label`（"新角色！/ 新配件！/ 新表情！/ 重复收集物"，带 `--new-type` 修饰符的是新增）。弹窗只停留约 2.5 秒 |
 | 开箱接口（战报用） | 页面点击后自己请求 `api/frontend/chests/open`，响应 `data` 里的 `asset_name`（如 `role_1502_1001.png`、`accessory_1000.png`、`emote_1102_angry.png`）、`asset_type`、`asset_id`、`rarity_type` |
-| 背包列表接口（战报用） | 开箱后页面自己请求 `api/frontend/bags/list`（连着两次，约 160 KB），响应 `data` 是数组，每项的 `asset_name`、`asset_type`、`rarity`（大小写不统一：`common` / `Uncommon` / `Rare`）、`quantity`（持有件数，列表里只有 > 0 的）。只取回正文，不替页面发请求 |
+| 背包列表接口（战报用） | 开箱后页面自己请求 `api/frontend/bags/list`（连着两次，约 160 KB），响应 `data` 是数组，每项的 `asset_name`、`asset_type`、`rarity`（大小写不统一：`common` / `Uncommon` / `Rare`）、`quantity`（持有件数，列表里只有 > 0 的）。只取回正文，不替页面发请求。每项还有 `role_id`（4 位数字、每件各不相同——**不是**游戏 UID，所以 UID 记号没法从页面里自动识别） |
 | 物品名称词典（战报用） | `localStorage['appearance_dict_assets_host_v1']` 是资源服务器地址；`<地址>/app/json-host/dict_host.json` 里的 `url.zh` 是中文词典（`character` / `series` / `accessory` / `emote` 四个分节） |
 
 - 字元余额 = `total_click_count − total_click_consume`，和界面显示一致；有效余额再叠加尚未入账的 `localClickCount`。
@@ -175,9 +178,17 @@
 `tests/test_odds.py` 里有一条反向的检查：遍历导出的每一个值，出现约定之外的字符串、小数、列表、空值、
 布尔值，或者任何物品的键和名字，测试就失败。
 
+**可选的 `uid_hint`**（1.5.0 起）不在这 11 个键里：`export_from_tally()` 只有在调用方明确传了合格的记号
+（恰好 5 个 ASCII 数字）时才多放这一个键，`export` 命令从来不传。记号由 `uid_hint_of()` 从使用者输入的完整 UID
+现取——首两位 + 末三位；不足 `UID_MIN_DIGITS`（8）位、不是纯 ASCII 数字的一律返回 `None`（中间至少得藏住 3 位）。
+完整的 UID 不落盘、不进日志、不回显（`tappo.py` 用 `getpass` 读）。记号只是给人看的：`members()` 把带记号的贡献者
+列成名单（箱数多的在前，最多 `MAX_MEMBERS` 位），**不参与去重**——5 位数字会撞，两个人记号一样各算一位。
+`mask_hint()` 是显示用的写法（`12****678`），名单在任何输出里都只出现打星的写法。
+
 **合并**（`tools/merge_stats.py`）把别人交来的文件当**不可信输入**：
 
-1. `check_export()`：顶层键必须恰好是那 11 个；各块只认约定的键和非负整数（`type(x) is int`，布尔值不行）；
+1. `check_export()`：顶层键必须包含那 11 个，此外只允许可选的 `uid_hint`（只认 5 个 ASCII 数字，`[0-9]` 而不是 `\d`：
+   Python 的 `\d` 认全角数字，JS 的不认，两边要对得上）；各块只认约定的键和非负整数（`type(x) is int`，布尔值不行）；
    每一块的箱数合计必须等于 `recorded`；新增 + 重复不能超过 `recorded`；导出日期不早于功能上线的那天
    （`FIRST_DAY`）、不在未来；箱数不超过 `MAX_COUNT`；**箱数还不能超过物理上限**——每天最多 `MAX_PER_DAY`（96）箱，
    从 `FIRST_DAY` 到导出那天一共几天就乘几（接口是匿名的，这一条挡住"一天开出一万箱"那种编出来的数据）；
@@ -186,8 +197,9 @@
 2. `pick_latest()`：同一个 `contributor` 只留 `(generated, recorded)` 最大的那份。
 3. `sum_exports()`：逐项相加，结果的结构和 `tally()` 一样，另加 `contributors`。
 
-`check_merged()` 是反方向的同一件事：校验一份**合并后的汇总**（结构同 `sum_exports()` 的结果）。
-它用在服务器回给客户端的数字上——服务器发来的东西同样不可信，结构不对就不显示。
+`check_merged()` 是反方向的同一件事：校验一份**合并后的汇总**（结构同 `sum_exports()` 的结果，外加可选的 `members`：
+`[{uid_hint, recorded}]`，人数不能超过贡献者数）。它用在服务器回给客户端的数字上——服务器发来的东西同样不可信，
+结构不对就不显示。`members` 会打到终端上，所以记号只认 5 个 ASCII 数字：藏不进控制字符。
 
 工具把每一份文件的处理结果逐行打印出来，是为了让汇总可以被核对：数字本身验证不了真假，谁都能手写一份 JSON。
 
@@ -195,18 +207,21 @@
 
 `merge_stats.py` 是"大家把文件交到 Issue 里、维护者在本机合并"。社区服务器把它自动化：
 `python tappo.py submit` 把导出 POST 到服务器，服务器用同一套规则校验、按贡献者去重、合并，任何人 `python tappo.py community` 都能看到结果。
-**这是整个工具里唯一联网的地方，只在这两个命令被运行时发生**；守护从不联网。
+**会联网的只有这两个命令（还有 `report` 第一次取物品图片），只在它们被运行时发生**；守护从不联网。
 
 | 部分 | 文件 | 说明 |
 |---|---|---|
-| 客户端 | `community.py` | `check_url()`：地址必须是 `https`（只有回环地址可以是 `http`，给本地试运行和测试用），不能带用户名密码、查询串、`#`。`submit()`：先在本地过一遍 `odds.check_export()`，发出去的是校验后的那份；`fetch_totals()`：GET。回复一律先过 `check_reply()`（只认 `ok` 和 `merged`，`merged` 交给 `odds.check_merged`）。连接器不跟随重定向（数据只发给填写的那个地址），回环地址不走系统代理 |
-| 命令 | `tappo.py` 的 `submit` / `community` | 地址来源：`--to` > 本目录 `community.json` 里的 `url` > `community.DEFAULT_URL`。`submit` 先把要发的 JSON 原样打印出来、写明"服务器看得到 IP 和提交时间"，回车确认后才发；`--dry-run` 只显示；`--yes` 不问 |
+| 客户端 | `community.py` | `check_url()`：地址必须是 `https`（只有回环地址可以是 `http`，给本地试运行和测试用），不能带用户名密码、查询串、`#`。`submit()`：先在本地过一遍 `odds.check_export()`，发出去的是校验后的那份；`fetch_totals()`：GET。回复一律先过 `check_reply()`（只认 `ok` 和 `merged`，`merged` 交给 `odds.check_merged`）。每个请求都带请求头 `x-tappo-members: 1`（新版服务器才随汇总附上名单）。`fetch_image()`：GET `<地址>/badge.svg`，取回的 SVG 先过 `check_image()`——它会被存进仓库、被浏览器当图片渲染，所以只认一张"素" SVG：必须以 `<svg` 开头，元素只能是 `svg / g / rect / text`，属性只能是一张固定的名单（颜色只认 `#hex` / `none`，数字只认数字），注释、处理指令、DOCTYPE 一律不收。连接器不跟随重定向（数据只发给填写的那个地址），回环地址不走系统代理 |
+| 命令 | `tappo.py` 的 `submit` / `community` | 地址来源：`--to` > 本目录 `community.json` 里的 `url` > `community.DEFAULT_URL`。`submit` 先把要发的 JSON 原样打印出来、写明"服务器看得到 IP 和提交时间"，回车确认后才发；`--dry-run` 只显示；`--yes` 不问。UID 记号：`--uid` 给了就用它（不合格直接报错退出）；没给 `--yes`、没给 `--dry-run`、而且 `sys.stdin.isatty()` 时用 `getpass` 问一句（直接回车 = 不带）；其余情况一律不带。`community --save-image 文件` 把服务器出的图片存到本地 |
 | 服务端 | `server/tappo-odds/rules.js` | `checkExport / isNewerOrEqual / pickLatest / sumExports`，和 `odds.py` 一一对应（纯函数，不碰 SDK） |
-| 服务端 | `server/tappo-odds/index.js` | HTTP 接口和数据库存取。`requestOf()` 把两代网关交给函数的格式统一成一个请求对象；`pgStore()` 把四个读写方法映射到 PostgreSQL（`app.rdb()`，用法同 Supabase 的 postgrest-js）；`serve()` 是最外层，失败一律回 500。`openDb()` 才 require `@cloudbase/node-sdk`，所以本地测试不需要它 |
+| 服务端 | `server/tappo-odds/index.js` | HTTP 接口和数据库存取。`requestOf()` 把两代网关交给函数的格式统一成一个请求对象；`pgStore()` 把四个读写方法映射到 PostgreSQL（`app.rdb()`，用法同 Supabase 的 postgrest-js）；`serve()` 是最外层，失败一律回 500。`openDb()` 才 require `@cloudbase/node-sdk`，所以本地测试不需要它。`totals(store, withMembers)` 汇总，带了请求头才附名单；`badge.svg` 路由交给 `badgeKeeper()`：结果在活着的实例里缓存十分钟（`Cache-Control: public, max-age=600`） |
+| 服务端 | `server/tappo-odds/badge.js` | `render(merged, now)`：汇总 → SVG 文本（纯函数，图上只有数字）。`wilson()` 和 `odds.wilson` 同一个公式 |
 
 **协议**（路径 `/tappo-odds`，请求和回复都是 JSON）：
 
-- `GET` → `{"ok": true, "merged": {contributors, total, unidentified, rarity, type, side, new, duplicate, month}}`
+- `GET` → `{"ok": true, "merged": {contributors, total, unidentified, rarity, type, side, new, duplicate, month}}`；
+  带请求头 `x-tappo-members: 1` 时 `merged` 里另附 `members: [{uid_hint, recorded}]`
+- `GET` `/badge.svg` → 图片（`image/svg+xml`）；别的请求方法 → `405`
 - `POST`，正文 = 一份导出 → `{"ok": true, "stored": true|false, "merged": …}`。`stored` 为 `false` 表示服务器上
   已有这个人更新的一份，这一份没覆盖。校验不过 → `400 {"ok": false, "reason": "…"}`；正文超过 64 KB → `413`
 - `DELETE ?contributor=<编号>`，请求头 `x-admin-key`：管理用，删掉某一位的数据。没设环境变量 `ADMIN_KEY` 时永远是 403
@@ -232,8 +247,16 @@
 - 匿名接口挡不住"认真地编数据"：物理上限只挡得住最离谱的，一个人也可以换着编号提交很多份。
   这里没有做鉴权、限流或验证码——那是另一档复杂度，也和"不收集任何身份信息"冲突。数字的可信度靠样本量稀释，
   所以页面上永远带着置信区间。
-- 服务器**不存** IP、请求头、UA。云平台自己的访问日志我们管不了。存的是导出里那 11 个字段加收到的那一天（`received`，
-  只为维护时好认）。
+- 服务器**不存** IP、请求头、UA。云平台自己的访问日志我们管不了。存的是导出里那 11 个字段（和提交的人自己选择带上的
+  `uid_hint`）加收到的那一天（`received`，只为维护时好认）。
+- **UID 记号是使用者自己选择公开的**，而且只是 UID 的一角（首两位 + 末三位，中间至少藏 3 位）：单凭它认不出一个人，
+  但它会出现在公开的名单里，所以 (a) 可选，直接回车就是不带；(b) 提交之前把"会出现在公开的贡献者名单里"写明白；
+  (c) 完整的 UID 在工具里只经过 `uid_hint_of()` 一次，不落盘、不进日志；(d) 不参与任何计算，只进名单。
+- **服务器出的图片也是不可信输入**：`check_image()` 按白名单收（见上表），因为那张图会被提交进仓库、被浏览器渲染。
+- **取物品图片**（`images.py`）：只认物品表里记下的、官方图片服务器（`kurogames.com` / `kurogames-global.com` 及其子域）上的
+  `https` 位图地址；请求只带域名 + 路径（查询串去掉）和 `User-Agent`，不带 cookie、Referer，不跟随重定向；
+  只收 PNG / JPEG / GIF / WebP（按文件头认），网页和 SVG 一律不存（缓存里的文件会被浏览器从本地打开，SVG 里可以带脚本）。
+  缓存文件名是路径的哈希，不含任何原始地址。默认按系统的代理设置走——不替使用者绕过它自己配的代理；`--direct` 才直连。
 - 同一个人的两次提交几乎同时到达时，"读旧的 → 比较 → 整份替换"不是原子的，后写的那份可能是旧的。
   没有用事务：这个窗口只有一次双击那么大，而且这个人下次提交就会纠正。
 - 日志里不打印提交内容，只打印错误码和状态。
@@ -277,23 +300,26 @@
 
 | 文件 | 写操作 |
 |---|---|
-| `tappo.py` | `install`：写 `HKCU\…\AppCompatFlags\Layers` 下 `WuwaTappo.exe` 的值；`uninstall`：删它。`config set/unset`：写本目录的 `config.json`。`export`：写本目录的 `tappo_export.json`（先写 `.tmp` 再替换），第一次导出时把贡献者编号记进 `tappo_items.json`。`submit` / `community`：**联网**（见[社区总概率](#社区总概率客户端与服务端)），自己不写文件 |
+| `tappo.py` | `install`：写 `HKCU\…\AppCompatFlags\Layers` 下 `WuwaTappo.exe` 的值；`uninstall`：删它。`config set/unset`：写本目录的 `config.json`。`export`：写本目录的 `tappo_export.json`（先写 `.tmp` 再替换），第一次导出时把贡献者编号记进 `tappo_items.json`。`submit` / `community`：**联网**（见[社区总概率](#社区总概率客户端与服务端)），自己不写文件（`community --save-image` 写指定的那个文件）。`report`：生成战报，并把缺的物品图片存进本目录的 `tappo_images/`（**联网**，见 `images.py`；`--no-download` 不取） |
 | `scripts/daemon.ps1` | `register`：注册/改写计划任务；`remove`：删除计划任务；各动作都会结束本目录启动的守护进程 |
 | `scripts/start_tappo.ps1` | 启动 WuwaTappo 进程（并在自己的进程环境里设一个环境变量） |
 | `scripts/apply_update.ps1` 及 `_elevated` | 结束守护、WuwaTappo、更新安装器进程；运行已下载的官方安装包；写本目录的 `tappo_update.log` |
 | `tappo_autochest.py` | 只写本目录的日志和状态文件；会启动/结束 WuwaTappo 和卡死的旧安装器。开箱后调用下面几个模块记录奖励、存背包快照、刷新战报。**不联网** |
 | `rewards.py` | 追加本目录的 `tappo_history.jsonl`，改写本目录的 `tappo_items.json` 和 `tappo_bag.json`（先写 `.tmp` 再替换）；点击宝箱前打开调试连接的 Network 域、取回页面自己那条开箱请求和背包列表请求的响应、开箱结束后关掉；让页面 `fetch` 它自己资源服务器上的公开词典。自己不联网 |
-| `report.py` | 只写本目录的 `tappo_report.html`（先写 `.tmp` 再替换）；读 `tappo_bag.json`。不联网 |
+| `report.py` | 只写本目录的 `tappo_report.html`（先写 `.tmp` 再替换）；读 `tappo_bag.json` 和 `tappo_images/` 里已经有的图片。不联网 |
 | `odds.py` | 自己不写任何东西（`ensure_contributor` 是调用 `rewards.save_registry` 写物品表）。不联网 |
-| `community.py` | **只有它联网**：`submit` 向服务器 POST 一份去敏导出，`fetch_totals` GET 汇总。自己不写文件 |
+| `community.py` | **联网**：`submit` 向服务器 POST 一份去敏导出，`fetch_totals` GET 汇总，`fetch_image` GET 图片。自己不写文件 |
+| `images.py` | **联网**：`fetch()` 向官方图片服务器 GET 一张图片（只带域名 + 路径和 `User-Agent`）。`sync()` 写本目录的 `tappo_images/`（先写 `.tmp` 再替换）；只有 `tappo.py report` 会调它 |
 | `tools/merge_stats.py` | 只写命令行里用 `--out` / `--md` 指定的两个文件（不给就不写）。不联网 |
+| `tools/community_snapshot.py` | **联网**：向社区服务器发两个 GET（汇总、图片）。只写命令行里指定的那个目录（数字没变就不写） |
 | `server/tappo-odds/*` | 不在本机运行（部署在云上）。在本机只被测试调用，数据库换成内存版，只监听 `127.0.0.1` |
 | `scripts/common.ps1`、`tools/scan_bundle.py`、`tests/*` | 无（`tests/test_scripts.py` 只写临时任务名、临时注册表键和临时目录，结束时清理；`tests/test_server.py` 只连本机回环地址上自己起的临时服务） |
 
 想自己核对一遍，在仓库里搜这些词就够了：`winreg`、`SetValueEx`、`DeleteValue`、`Register-ScheduledTask`、
 `Unregister-ScheduledTask`、`Start-ScheduledTask`、`Stop-ScheduledTask`、`Stop-Process`、`taskkill`、`Start-Process`、`set_compat_flag`、
 `Network.enable`、`getResponseBody`、`fetch(`、`urlopen`、`build_opener`、`.open(`。
-最后三个只应出现在 `community.py` 里。
+`urlopen` 只应出现在 `cdp.py`（连本机的调试端口列页面）和测试里；`build_opener` 只应出现在 `community.py` 和 `images.py` 里
+（两个模块的连接器都是 `community.build_opener()` 造的：不跟随重定向）。
 
 ## 几个硬约定
 
@@ -318,9 +344,13 @@
 10. **去敏导出的内容只能按白名单构造**。要加一个字段，先想清楚它会不会把一份数据和某个人对上，
     再同时改 `odds.EXPORT_KEYS`、`check_export()` 和 `tests/test_odds.py` 里的 E2 / V2 两组检查。
     背包快照（`tappo_bag.json`）永远不进导出：它是整个背包的清单。
+    唯一可有可无的键是 `uid_hint`（提交的人自己选择带上的 UID 记号）：它不进 `export` 写出的文件，不参与去重和任何计算；
+    完整的 UID 在工具里只经过 `odds.uid_hint_of()` 一次，任何地方都不许落盘、记日志或回显。
 11. **联网只能发生在用户主动运行的命令里**。守护和测试都不连外网（测试只连 `127.0.0.1` 上自己起的临时服务）。
-    要新增联网的功能，先更新 README 里"网络"那一段，再动代码；新功能得像 `submit` 一样，发什么、
-    服务器能看到什么，先摆出来、问一句。
+    `report.py` 被守护调用，所以它只能用 `images.py` 里不联网的那几个函数（`sources` / `cached_path`），
+    下载（`fetch` / `sync`）只许 `tappo.py report` 调。要新增联网的功能，先更新 README 里"网络"那一段，再动代码；
+    新功能得像 `submit` 一样，发什么、服务器能看到什么，先摆出来——要发出使用者数据的还得问一句；
+    只下载公开内容的，至少先说清楚取什么、从哪台服务器取、怎么不要这一步（`report` 取图片就是这样做的）。
 12. **导出的格式或校验规则改了，三处要一起改**：`odds.py`、`server/tappo-odds/rules.js`，还有两边各自的对拍用例
     （`tests/test_server.py` 的 P 系列会让 Python 和 JS 对同一批数据各算一遍，逐份比对收 / 拒、原因和合并结果）。
 
@@ -334,13 +364,16 @@ python tests/run_all.py
 |---|---|---|
 | `test_cdp.py` | 帧编解码向量、握手请求格式、超时后连接不作废、半帧不错位、分片重组、回应 ping、Closing 握手、事件缓冲、从多个页面里选宠物页 | 用假 socket 按脚本吐字节，不走网络。对照测试在回环地址上临时起一个服务端 |
 | `test_report.py` | 奖励字段的整理、物品中文名的拼法、词典读取失败后的重试节流、本地记录文件（坏文件、写不了）、开箱接口响应的收集、背包列表响应的解析与快照的存取、战报的汇总/转义/折叠/日志计数、爆率统计和收集与合成两节 | 假连接按脚本给事件和响应正文；记录、物品表、快照、网页、日志样本全在临时目录，并核对项目目录一个文件都没变 |
-| `test_odds.py` | 置信区间（和独立算法逐个端点对照）、已知分布的抽样核对、小计的每一块、导出里到底有什么、逐类拒收（含物理上限）、去重、命令行工具 | 纯计算 + 临时目录；贡献者编号、合并输出都写临时目录；命令行工具另起进程跑在临时目录上 |
+| `test_images.py` | 哪些图片地址肯取、缓存文件名、只收位图、取图时的请求、把缓存补齐的流程（已有的不再取、上限、歇息、目录建不出来）、战报怎么用本地文件（含跨盘）、`report` 的说明文字和 `--direct` / `--no-download`、守护那条路从不下载 | 缓存目录、物品表、战报都写临时目录，并核对项目目录里没有多出 `tappo_images/`。只有一项对着本机回环地址上自己起的假服务器发真请求 |
+| `test_odds.py` | 置信区间（和独立算法逐个端点对照）、已知分布的抽样核对、小计的每一块、导出里到底有什么、可选的 UID 记号（取法、校验、名单、打星的显示）、逐类拒收（含物理上限）、去重、命令行工具 | 纯计算 + 临时目录；贡献者编号、合并输出都写临时目录；命令行工具另起进程跑在临时目录上 |
 | `test_failure_policy.py` | 守护对各类失败的处理、开箱记录与背包快照（T22~T29：没收集到、只有一边、连接抖动、奖励模块坏了、文件写不了、背包响应早到 / 晚到 / 不来 / 取不回 / 存不下、确认时刻只记第一次）、配置校验、单实例锁（含跨进程、持锁进程被杀）、拉起失败的日志、跟随退出的判断顺序 | `FakeCDP` 按表达式分派；日志、状态文件、记录文件指向临时目录；锁用测试专用的名字 |
-| `test_server.py` | 服务端的本地测试（调 `node server/tappo-odds/test/run.js`）；对拍：十几份合格的和六百多份改坏的导出，Python 的 `check_export / merge_exports` 和服务端的 `rules.js` 逐份比对；客户端的地址检查、各种出错的措辞、不跟随重定向；在本机回环地址上把服务端跑起来，`submit` → 服务器 → `community` 真的走一遍，`tappo.py submit` 的确认流程也走一遍 | 数据库换成内存版；只连 `127.0.0.1` 上测试自己起的临时服务（设了 `NO_PROXY`，系统代理不插手）；`submit` 用的是临时目录里的合成记录，真实的记录和物品表不碰。没装 Node.js 就跳过要起服务端的几项 |
+| `test_server.py` | 服务端的本地测试（调 `node server/tappo-odds/test/run.js`）；对拍：二十来份合格的和八百多份改坏的导出，Python 的 `check_export / merge_exports / members` 和服务端的 `rules.js` 逐份比对；UID 记号与名单的校验；客户端的地址检查、各种出错的措辞、不跟随重定向、`check_image` 对各种 SVG 的收 / 拒；在本机回环地址上把服务端跑起来，`submit` → 服务器 → `community` 真的走一遍（含交互问 UID、`--uid`、图片、快照工具），`tappo.py submit` 的确认流程也走一遍 | 数据库换成内存版；只连 `127.0.0.1` 上测试自己起的临时服务（设了 `NO_PROXY`，系统代理不插手）；`submit` 用的是临时目录里的合成记录，真实的记录和物品表不碰。没装 Node.js 就跳过要起服务端的几项 |
 | `test_scripts.py` | 真的走一遍：计划任务注册/启动/停止/重启/删除、兼容性标志写/删、`config` 命令、`report` 命令、`export` 命令、`submit --dry-run`（默认地址有和没有两种）、`.bat` 分发器 | **临时任务名**、**临时注册表键**、**临时目录**。目录里的"守护"是真实源码，只是入口换成睡眠。结束时清理，并核对真实的任务和标志前后完全一致 |
 
 `test_scripts.py` 需要装了 WuwaTappo 才会跑安装/卸载那几项；没装会跳过它们。它不会在测试里拉起 Tappo。
 每个测试文件跑完都会删掉自己的临时目录，不在 `%TEMP%` 里留东西（新增测试文件时记得照做）。
+"项目目录一个文件都没变"的那条检查要把守护自己的运行数据（`tappo_*.log/json/jsonl/html`）排除在外：
+守护每几十秒就写一行日志，测试一长就会撞上，那是误报。
 
 想手动连一次真实页面看客户端是否正常：`python tests/test_cdp.py --live`（只读探测，会打印延迟）。
 想在本机试服务端：`node server/tappo-odds/test/serve.js 8787`（内存数据库，只监听 `127.0.0.1`），
@@ -421,3 +454,18 @@ python tests/run_all.py
 - **给 Node 的进程发终止信号要用 `terminate()`**（Windows 上就是 `TerminateProcess`）并在测试收尾时做；
   用 `&` 起在 shell 里的调试服务器记得关——`node x.js` 在 Windows 上其实是两个进程（启动器 + 本体）。
 - **`http.server` 的假服务器和 `urllib` 都要防系统代理**：测试里设 `NO_PROXY=127.0.0.1,localhost`。
+- **测试里绝不能让 `getpass` 碰到真的控制台**：有的运行环境里 `sys.stdin.isatty()` 恒为真（哪怕输入被重定向了），
+  Windows 上 `getpass.getpass()` 又是直接读控制台的——一调用就永远等下去（整个测试文件挂死，只能按进程名去结束它）。
+  所以命令本身只在"是终端、没加 `-y`、不是 `--dry-run`"时才问；测试里把 `sys.stdin` 换成 `isatty()` 可控的替身，
+  把 `getpass.getpass` 也换成替身。
+- **别在同一个表达式里给局部变量起和模块级函数一样的名字**：`markdown()` 里加了个局部变量 `rows`，
+  把模块级的 `rows()` 函数遮住了，一跑到就 `UnboundLocalError`。
+- **".gitignore 里不带斜杠的模式在每一层目录都生效"**：`community.json` 把快照目录里的同名文件也挡掉了。
+  只想挡根目录那一个就写 `/community.json`。
+- **`os.path.relpath()` 跨盘会抛 `ValueError`**（网页在 C:、缓存在 D:）：退回 `Path.as_uri()` 的 `file:///` 绝对地址。
+- **取官方图片走系统代理时一张要 9~15 秒，直连 0.5~1.6 秒**（真机量的）。默认不替使用者绕过它自己配的代理，
+  所以第一次取几十张图要等几分钟——命令里先说清楚"可能要等几分钟"，并给一个 `--direct`。
+- **网关回来的 HTTP 头名字可能是小写的**：`dict(resp.headers)` 之后按 `Content-Type` 去取会得到 `None`，取回复头要不分大小写
+  （Node 自己起的服务总是规范成首字母大写，本地测试发现不了）。
+- **背包列表响应里的 `role_id` 不是游戏 UID**（4 位、每件物品各不相同）。想自动带 UID 记号这条路走不通，
+  记号只能在提交时由使用者自己输入。页面的 localStorage 里也没有游戏 UID（只有登录账号的 cuid，那个不能当 UID 用）。

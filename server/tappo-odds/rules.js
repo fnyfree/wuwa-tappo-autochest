@@ -14,11 +14,16 @@ const FIRST_DAY = '2026-12-07'; // 去敏导出是 1.2.0 才有的：日期更�
 const FIRST_MONTH = '2026-12';  // 开箱记录是 1.1.0 才有的
 const EXPORT_KEYS = ['schema', 'tool', 'generated', 'contributor', 'recorded', 'unidentified',
   'rarity', 'by_type', 'by_side', 'new_vs_duplicate', 'by_month'];
+// 可选的键：uid_hint = 游戏 UID 的首两位 + 末三位（5 个数字）。提交的人自己选要不要带；
+// 只是给人看的记号，不用来去重（5 位数字会撞：两个人带上一样的记号时不能当成同一个人）
+const OPTIONAL_KEYS = ['uid_hint'];
 const MERGED_KEYS = ['contributors', 'total', 'unidentified', 'rarity', 'type', 'side', 'new', 'duplicate', 'month'];
+const MAX_MEMBERS = 2000;        // 名单最多列这么多位（带的 UID 记号的贡献者一般远不到这个数）
 
 const DATE_RE = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/;
 const MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
 const CONTRIBUTOR_RE = /^[0-9a-f]{16}$/;
+const UID_HINT_RE = /^\d{5}$/;
 // 和 Python 的 [\w.\- ]{1,60} 对应：\w = 文字、数字、下划线（两边都认 Unicode 的字母和数字）
 const TOOL_RE = /^[\p{L}\p{N}_.\- ]{1,60}$/u;
 
@@ -85,12 +90,12 @@ function shiftDays(day, n) {
 const daysBetween = (a, b) => Math.round((Date.parse(b + 'T00:00:00Z') - Date.parse(a + 'T00:00:00Z')) / 86400000);
 
 // 检查一份交上来的导出 → { clean }（规范化后的内容）或 { reason }（不合格的原因）。
-// 导出是别人交上来的，不可信：只认约定的键和非负整数，多出来的键一律不要。
+// 导出是别人交上来的，不可信：只认约定的键和非负整数，多出来的键一律不要（可选的 uid_hint 只认 5 个数字）。
 // 原因里只说哪一块不对，不回显文件里的内容
 function checkExport(obj, now = Date.now()) {
   if (!isObject(obj)) return { reason: '不是一个 JSON 对象' };
   const keys = Object.keys(obj);
-  if (keys.length !== EXPORT_KEYS.length || !keys.every((k) => EXPORT_KEYS.includes(k))) {
+  if (!EXPORT_KEYS.every((k) => keys.includes(k)) || !keys.every((k) => EXPORT_KEYS.includes(k) || OPTIONAL_KEYS.includes(k))) {
     return { reason: '顶层的键和约定不一致（多了或少了）' };
   }
   if (!Number.isInteger(obj.schema) || obj.schema !== SCHEMA) {
@@ -151,6 +156,10 @@ function checkExport(obj, now = Date.now()) {
   if (total({ n: clean.new_vs_duplicate.new || {}, d: clean.new_vs_duplicate.duplicate || {} }) > recorded) {
     return { reason: '新增 + 重复 比 recorded 还多' };
   }
+  if (obj.uid_hint !== undefined) {
+    if (typeof obj.uid_hint !== 'string' || !UID_HINT_RE.test(obj.uid_hint)) return { reason: 'uid_hint 不是 5 个数字' };
+    clean.uid_hint = obj.uid_hint;
+  }
   return { clean };
 }
 
@@ -194,5 +203,14 @@ function sumExports(latest) {
   return merged;
 }
 
-module.exports = { SCHEMA, ORDER, TYPES, SIDES, MERGED_KEYS, checkExport, isNewerOrEqual, pickLatest, sumExports,
-  dayInBeijing };
+// 带了 UID 记号的贡献者的名单：[{uid_hint, recorded}]，箱数多的在前，一样多按记号排。
+// 要的人（请求头 x-tappo-members: 1）才随汇总一起回；不带记号的人不出现，所以这份名单比总人数短是正常的
+function members(latest) {
+  const list = [...latest.values()].filter((e) => UID_HINT_RE.test(e.uid_hint || ''))
+    .map((e) => ({ uid_hint: e.uid_hint, recorded: e.recorded }));
+  list.sort((a, b) => b.recorded - a.recorded || (a.uid_hint < b.uid_hint ? -1 : a.uid_hint > b.uid_hint ? 1 : 0));
+  return list.slice(0, MAX_MEMBERS);
+}
+
+module.exports = { SCHEMA, ORDER, TYPES, SIDES, MERGED_KEYS, OPTIONAL_KEYS, MAX_MEMBERS, UID_HINT_RE, checkExport,
+  isNewerOrEqual, pickLatest, sumExports, members, dayInBeijing };
