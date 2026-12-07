@@ -493,4 +493,6 @@ check("T28c 战报网页刷新失败：只记一行日志，开箱和记录都�
 
 failed = [n for n, c in results if not c]
 print(f"\n{len(results) - len(failed)}/{len(results)} 通过" + (f"，失败: {failed}" if failed else ""))
+import shutil
+shutil.rmtree(_tmp, ignore_errors=True)          # 跑完把自己的临时目录删掉，别在 %TEMP% 里越留越多
 sys.exit(1 if failed else 0)
