@@ -389,8 +389,8 @@ def _odds_section(t):
                    + "".join(f'<td class="n">{odds.pct(counts.get(r, 0) / m)}</td>' for r in odds.ORDER) + "</tr>")
     out.append("</tbody></table>")
     out.append('<p class="sub" style="margin-top:14px">表头的 金 / 紫 / 蓝 / 绿 = 史诗 / 稀有 / 精良 / 普通。'
-               '想把自己的数据算进大家的总概率：运行 <code>python tappo.py export</code>，它只导出这里的汇总数字'
-               '（社区服务器部署好之后，<code>python tappo.py submit</code> 可以直接提交，见 README）。</p>')
+               '想把自己的数据算进大家的总概率：运行 <code>python tappo.py export</code>，它只导出这里的汇总数字；'
+               '<code>python tappo.py submit</code> 会先给你看要发的全部内容、确认后才发给社区服务器（见 README）。</p>')
     out.append("</div>")
     return "".join(out)
 
@@ -417,7 +417,7 @@ def _bag_section(bag):
     """收集与合成：背包快照里已收集多少、多出来多少，按合成规则还能合成几次。快照只在本机，不进导出"""
     if not bag or not bag["items"]:
         return ('<div class="panel empty">还没有背包快照。守护每次开箱后会顺手记下页面自己刷新的背包列表；'
-                '刚升级到 1.3.0 的话重启一次守护（python tappo.py restart），开过一箱之后这里就有内容。</div>')
+                '刚升级的话重启一次守护（python tappo.py restart），开过一箱之后这里就有内容。</div>')
     s = bag_summary(bag)
     t = s["total"]
     upgrade = sum(n // UPGRADE_NEED for n in s["groups"].values())

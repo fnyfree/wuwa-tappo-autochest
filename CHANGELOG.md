@@ -2,6 +2,34 @@
 
 本文件记录本工具（不是 WuwaTappo 本身）的版本变化。WuwaTappo 官方更新后的适配情况见 [README](README.md#tappo-官方更新时怎么办)。
 
+## [1.4.0] - 2026-12-07
+
+### 新增
+- **社区服务器上线了**：`python tappo.py submit` / `community`（和两个 `.bat`）现在开箱即用，地址写进了 `community.py` 的
+  `DEFAULT_URL`。服务端部署在腾讯云开发的一个体验版环境上（每月额度有限，见 `server/tappo-odds/README.md`「额度与费用」）。
+- `server/tappo-odds/schema.sql`：建表语句。数据存在环境里 PostgreSQL 的一张表 `tappo_submissions`，
+  打开了行级安全且不设策略，并收掉了平台默认发给匿名 / 登录角色的权限——只有带密钥的云函数能读写。
+- `cloudbase/migrations/`：用 CloudBase 工具建表时留下的两条记录（建表、收权限），换个环境部署时工具靠它对账。
+
+### 变更
+- **服务端的存储从文档数据库换成了 PostgreSQL**（`pgStore()`）：新开通的云开发环境是"云函数 V2"，
+  只有 Node.js 24、只有 PostgreSQL、没有文档数据库，访问数据库还要给函数配一把环境的 API Key。
+  接口、校验、去重、合并的规则都没变；读表改成每批 200 行，免得被服务端的行数上限悄悄截断。
+- **服务端同时认两代网关交给函数的格式**（`requestOf()`）：新版 HTTP 网关把 JSON 正文解析好后直接当 `event`，
+  方法、地址、请求头在 `context.httpContext` 里；旧版 HTTP 访问服务的格式照旧支持。
+- 最外层拆出 `serve()`：不管里面怎么失败都回 500，日志只记错误码和一句说明（不记 details / hint，不记提交内容）。
+
+### 修复
+- `tests/test_scripts.py`：默认地址填上以后，"没配地址"那条测试改成先在内存里清空默认地址再跑，保证测试全程不联网。
+
+### 说明
+- 额度：云函数 V2 按实例运行时长计费，一次零星调用至少按 1 分钟算（默认规格约 1.83 资源点）。体验版每月 3,000 资源点，
+  折合每月大约 1,600 次零星调用；用完当月停服，不会多扣钱。`community` 每看一次就是一次调用。
+- 维护：管理删除需要给函数设环境变量 `ADMIN_KEY`，现在没设，所以接口删除永远是 403（删数据去数据库控制台）。
+- 自动测试 247 项（`tests/test_scripts.py` 多 1 项；服务端的本地测试 21 项，含 PostgreSQL 映射和新版网关格式的 6 项）。
+  其中 7 项需要 `websockets`、11 项需要 Node.js，没有则跳过。
+- 用 CloudBase 的 AI 工具部署要 2.38 及以上的 `@cloudbase/cloudbase-mcp`：2.23 那版不认云函数 V2。
+
 ## [1.3.0] - 2026-12-07
 
 ### 新增

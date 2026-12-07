@@ -265,7 +265,7 @@ python tools/merge_stats.py 提交/ --md 总概率.md          另存成可以�
 - 该类型里稀有度最高的一档不能升阶。本工具看不到图鉴的全貌，所以每一档都按能升阶算了——如果某个类型的「稀有」
   已经是最高一档，它的升阶次数要扣掉。
 - 页面只在开箱后刷新背包，所以快照停在**上一次自动开箱那一刻**：你自己合成过、或者刚得到新东西，要等下一箱开完才会更新。
-- 刚升级到 1.3.0 时这一栏只有一句提示，守护开过一箱之后才有内容。守护要是升级前就启动着，先 `python tappo.py restart`。
+- 刚升级、守护还没开过箱时这一栏只有一句提示，开过一箱之后才有内容。守护要是升级前就启动着，先 `python tappo.py restart`。
 - 这一步出任何错都只记一行日志，不影响开箱。删掉 `tappo_bag.json` 只是丢掉快照，下次开箱会重新记。
 
 ## 社区总概率
@@ -300,10 +300,10 @@ python tappo.py community           只看大家的总概率（只下载，不�
 **数字的真假没法验证**——匿名接口谁都能提交编好的数据。物理上限只挡得住最离谱的；贡献者多起来之后，
 个别造假的影响会被稀释，但不会消失。看总概率时也请带着区间看。
 
-**地址**：社区服务器的地址写在 `community.py` 的 `DEFAULT_URL` 里。**1.3.0 发布时它还是空的**——服务端的代码已经就绪
-（`server/tappo-odds/`），服务器本身要等维护者部署，地址会随之后的版本填上；在那之前这两个命令会提示
-「还没有配置社区服务器的地址」。想自己用一台（或者自己部署一台，步骤见 [server/tappo-odds/README.md](server/tappo-odds/README.md)）：
-在本目录建一个 `community.json`，写一行 `{"url": "https://你的地址/tappo-odds"}`；或者每次用 `--to 地址` 指定。
+**地址**：社区服务器的地址写在 `community.py` 的 `DEFAULT_URL` 里——现在填的是维护者部署在腾讯云开发上的那一台
+（2026-12-07 上线，一个每月额度有限的体验版环境，账算在 [server/tappo-odds/README.md](server/tappo-odds/README.md) 里）。
+想自己用一台（或者自己部署一台，步骤见同一个 README）：在本目录建一个 `community.json`，写一行
+`{"url": "https://你的地址/tappo-odds"}`；或者每次用 `--to 地址` 指定。
 地址必须是 `https`，不跟随重定向——数据只发给这个地址。连接走系统的代理设置。
 
 不想把数据发到任何地方？完全可以：Issue + `merge_stats.py` 那条路照常可用，这两个命令不运行就一个包都不发。
@@ -449,11 +449,11 @@ python tools/scan_bundle.py
 | 战报里没有「爆率统计」这一节 | 守护还是 1.2.0 之前启动的，或者还没生成过战报 | `python tappo.py restart`，再双击 `查看战报.bat` |
 | 战报的「收集与合成」只有一句提示 | 守护还是 1.3.0 之前启动的，或者升级后还没开过箱 | `python tappo.py restart`，开过一箱之后再 `查看战报.bat` |
 | 「收集与合成」里的数字是旧的 | 快照停在上一箱开完那一刻；你自己合成过或刚得到新东西 | 等下一箱开完自动更新（想立刻看就在游戏里合成后开一箱） |
-| `submit` / `community` 说「还没有配置社区服务器的地址」 | 内置的地址是空的，本目录也没有 `community.json` | 按[社区总概率](#社区总概率)建 `community.json`，或用 `--to 地址` 指定 |
+| `submit` / `community` 说「还没有配置社区服务器的地址」 | 用的是 1.3.0 或更早的版本（那时内置地址是空的），本目录也没有 `community.json` | 升级到 1.4.0 或更新；或者按[社区总概率](#社区总概率)建 `community.json`，或用 `--to 地址` 指定 |
 | `submit` 说「要提交的数据没通过本地校验」 | 导出内容和约定对不上（记录文件被改坏过，或工具版本混用） | 什么都没发。先跑 `python tappo.py export` 看报什么，仍不对就提 Issue |
 | `submit` 说「服务器拒收（HTTP 400：…）」 | 服务器那边校验没过（本地校验和它是一套规则，正常不会发生） | 把那句话和 `python tappo.py export --stdout` 的输出发个 Issue |
-| `submit` / `community` 说「连不上服务器」 | 网络 / 代理问题，或者服务器地址变了、还没部署 | 浏览器直接打开那个地址试试；`--to` 换地址 |
-| 「服务器返回 404」或「服务器的回复看不懂」 | 地址指到了别的东西（填错、填了旧域名、服务端还没部署） | 核对地址；部署见 [server/tappo-odds/README.md](server/tappo-odds/README.md) |
+| `submit` / `community` 说「连不上服务器」 | 网络 / 代理问题；或者服务器停了（社区服务器是每月额度有限的体验版，额度用完或环境到期就会停，过一阵再试） | 浏览器直接打开那个地址试试；`--to` 换地址 |
+| 「服务器返回 404」或「服务器的回复看不懂」 | 地址指到了别的东西（填错、填了旧域名），或者那一台的服务端是别的版本 | 核对地址；部署见 [server/tappo-odds/README.md](server/tappo-odds/README.md) |
 | `python tappo.py export` 说物品表写不进去 | 目录只读，或被别的程序占着 | 贡献者编号存不下来就没法导出；处理好后重试 |
 | `tools/merge_stats.py` 拒收了某份文件 | 结构和约定不一致：被改过、不是本工具导出的、版本不兼容 | 看它打印的原因；让对方用 `python tappo.py export` 重新导出 |
 | `status` 说 `config.json` 有误 | 配置写错，守护拒绝启动 | 按提示改好，`python tappo.py config` 可直接看到每一项，然后 `restart` |
@@ -533,8 +533,10 @@ Tappo 本身、它的数据、你的字元都不受影响；之后手动启动 T
 │   └── apply_update_elevated.ps1  官方更新修复（提权部分，由上一个脚本拉起）
 ├── server/tappo-odds/       社区总概率的服务端：腾讯云开发 CloudBase 上的一枚云函数（不在本机运行）
 │   ├── rules.js               校验与合并的规则，和 odds.py 一一对应（有对拍测试）
-│   ├── index.js               HTTP 接口和数据库存取
+│   ├── index.js               HTTP 接口和数据库存取（新旧两种网关的入口格式都认）
+│   ├── schema.sql             建表语句：数据放在环境里 PostgreSQL 的一张表，带行级安全
 │   └── test/                  本地测试、对拍脚本、本机试运行用的小服务器
+├── cloudbase/migrations/     用 CloudBase 工具建表时留下的记录（内容和 schema.sql 一致），换个环境部署时工具靠它对账
 ├── tools/
 │   ├── scan_bundle.py       Tappo 更新后的前端兼容性扫描（只读）
 │   └── merge_stats.py       把大家导出的爆率统计合起来算总概率（只读输入文件）
@@ -580,7 +582,8 @@ It also logs what every chest gave and turns that into an offline **loot report*
 (how many collectibles you own and how many more upgrades the in-game fusion rules allow, from a local bag snapshot).
 `python tappo.py export` produces a de-identified file of aggregate counts only (no account, no timestamps, no item names);
 `tools/merge_stats.py` combines such files offline, and `python tappo.py submit` / `community` do the same through an
-optional community server (code in `server/tappo-odds`, a Tencent CloudBase function).
+optional community server (code in `server/tappo-odds`, a Tencent CloudBase function backed by a PostgreSQL table;
+the address of the deployed instance is in `community.py`).
 
 - Windows 10/11 + Python 3.8+, **no third-party packages**
 - One entry point: `python tappo.py install|uninstall|start|stop|restart|status|log|stats|report|export|submit|community|config|update|run`

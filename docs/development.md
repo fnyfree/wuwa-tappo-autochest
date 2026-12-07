@@ -40,7 +40,7 @@
 | `odds.py` | 爆率统计：小计、Wilson 置信区间、去敏导出的构造、合并多份导出时的校验与相加、对"合并后的汇总"的校验。**纯计算**：不读文件、不联网、自己不写任何东西（贡献者编号是让 `rewards.save_registry` 写的） |
 | `community.py` | 社区总概率的客户端：`submit()` 把去敏导出 POST 到服务器，`fetch_totals()` 取回汇总。**整个工具里只有它联网**，而且只有 `tappo.py submit / community` 会用到它。只用标准库 |
 | `tappo.py` | 命令行入口。读系统现状（只读）、写/删兼容性标志（它唯一自己写注册表的地方）、调用 `scripts/` |
-| `server/tappo-odds/` | 社区总概率的服务端：腾讯云开发 CloudBase 上的一枚 Event 云函数，挂在 HTTP 访问服务上。不在本机运行，也不属于"零第三方依赖"的范围（它依赖 `@cloudbase/node-sdk`，部署时在云端安装）。`rules.js` 是 `odds.py` 校验与合并部分的 JS 版，有对拍测试 |
+| `server/tappo-odds/` | 社区总概率的服务端：腾讯云开发 CloudBase 上的一枚 Event 云函数（云函数 V2，Node.js 24），挂在 HTTP 网关上，数据在环境里 PostgreSQL 的一张表（`schema.sql`）。不在本机运行，也不属于"零第三方依赖"的范围（它依赖 `@cloudbase/node-sdk` 4.x，部署时在云端安装）。`rules.js` 是 `odds.py` 校验与合并部分的 JS 版，有对拍测试 |
 | `scripts/common.ps1` | 找 `pythonw.exe`、找 `WuwaTappo.exe`、找/停本目录的守护 |
 | `scripts/daemon.ps1` | 计划任务的注册/删除、守护的启停。守护能通过任务启动就通过任务（这样任务计划的"失败自动重启"才管得到它） |
 | `scripts/start_tappo.ps1` | 带调试端口启动 Tappo。先检查兼容性标志，没有就拒绝（否则会弹 UAC 且带不上端口） |
@@ -202,7 +202,7 @@
 | 客户端 | `community.py` | `check_url()`：地址必须是 `https`（只有回环地址可以是 `http`，给本地试运行和测试用），不能带用户名密码、查询串、`#`。`submit()`：先在本地过一遍 `odds.check_export()`，发出去的是校验后的那份；`fetch_totals()`：GET。回复一律先过 `check_reply()`（只认 `ok` 和 `merged`，`merged` 交给 `odds.check_merged`）。连接器不跟随重定向（数据只发给填写的那个地址），回环地址不走系统代理 |
 | 命令 | `tappo.py` 的 `submit` / `community` | 地址来源：`--to` > 本目录 `community.json` 里的 `url` > `community.DEFAULT_URL`。`submit` 先把要发的 JSON 原样打印出来、写明"服务器看得到 IP 和提交时间"，回车确认后才发；`--dry-run` 只显示；`--yes` 不问 |
 | 服务端 | `server/tappo-odds/rules.js` | `checkExport / isNewerOrEqual / pickLatest / sumExports`，和 `odds.py` 一一对应（纯函数，不碰 SDK） |
-| 服务端 | `server/tappo-odds/index.js` | HTTP 接口（`exports.main`）和数据库存取。`makeStore()` 把"集合不存在就建一个再重来一次"包在读写外头；`openDb()` 才 require `@cloudbase/node-sdk`，所以本地测试不需要它 |
+| 服务端 | `server/tappo-odds/index.js` | HTTP 接口和数据库存取。`requestOf()` 把两代网关交给函数的格式统一成一个请求对象；`pgStore()` 把四个读写方法映射到 PostgreSQL（`app.rdb()`，用法同 Supabase 的 postgrest-js）；`serve()` 是最外层，失败一律回 500。`openDb()` 才 require `@cloudbase/node-sdk`，所以本地测试不需要它 |
 
 **协议**（路径 `/tappo-odds`，请求和回复都是 JSON）：
 
@@ -210,6 +210,18 @@
 - `POST`，正文 = 一份导出 → `{"ok": true, "stored": true|false, "merged": …}`。`stored` 为 `false` 表示服务器上
   已有这个人更新的一份，这一份没覆盖。校验不过 → `400 {"ok": false, "reason": "…"}`；正文超过 64 KB → `413`
 - `DELETE ?contributor=<编号>`，请求头 `x-admin-key`：管理用，删掉某一位的数据。没设环境变量 `ADMIN_KEY` 时永远是 403
+
+**部署的实情**（2026-12-07 第一次部署时踩出来的，操作步骤和额度的账都在 `server/tappo-odds/README.md`）：
+
+- 新开通的云开发环境是**云函数 V2**（环境信息里 `Backend` 是 `cbf`）：只有 Node.js 24；没有文档数据库，只有 PostgreSQL；
+  函数访问数据库要配一把环境的 API Key（环境变量 `CLOUDBASE_APIKEY`），不像 V1 那样自动下发临时密钥。
+- **新版 HTTP 网关交给函数的格式变了**：JSON 正文解析好后直接当 `event`，方法、地址、请求头在第二个参数的
+  `context.httpContext` 里，请求头名全是小写，查询参数要从 `url` 里取。不是合法 JSON、或者不是对象 / 数组的正文，
+  网关自己就回 400，到不了函数。函数两种格式都认，`requestOf()` 是唯一的分岔点。
+- **平台默认让 `anon` 能读 public 里新建的表**。`schema.sql` 里打开行级安全、不设策略，再把 `anon` / `authenticated`
+  的权限收掉；少了这两句，拿着环境公开密钥的任何人都能直接读写那张表。
+- **按实例运行时长计费**，一次零星调用至少算一分钟（体验版的额度折合每月一千多次）。所以服务端每次请求只做
+  "读表、相加"这一件事，客户端也不轮询。
 
 **威胁模型与取舍**（改动这部分之前先读一遍）：
 
@@ -325,7 +337,7 @@ python tests/run_all.py
 | `test_odds.py` | 置信区间（和独立算法逐个端点对照）、已知分布的抽样核对、小计的每一块、导出里到底有什么、逐类拒收（含物理上限）、去重、命令行工具 | 纯计算 + 临时目录；贡献者编号、合并输出都写临时目录；命令行工具另起进程跑在临时目录上 |
 | `test_failure_policy.py` | 守护对各类失败的处理、开箱记录与背包快照（T22~T29：没收集到、只有一边、连接抖动、奖励模块坏了、文件写不了、背包响应早到 / 晚到 / 不来 / 取不回 / 存不下、确认时刻只记第一次）、配置校验、单实例锁（含跨进程、持锁进程被杀）、拉起失败的日志、跟随退出的判断顺序 | `FakeCDP` 按表达式分派；日志、状态文件、记录文件指向临时目录；锁用测试专用的名字 |
 | `test_server.py` | 服务端的本地测试（调 `node server/tappo-odds/test/run.js`）；对拍：十几份合格的和六百多份改坏的导出，Python 的 `check_export / merge_exports` 和服务端的 `rules.js` 逐份比对；客户端的地址检查、各种出错的措辞、不跟随重定向；在本机回环地址上把服务端跑起来，`submit` → 服务器 → `community` 真的走一遍，`tappo.py submit` 的确认流程也走一遍 | 数据库换成内存版；只连 `127.0.0.1` 上测试自己起的临时服务（设了 `NO_PROXY`，系统代理不插手）；`submit` 用的是临时目录里的合成记录，真实的记录和物品表不碰。没装 Node.js 就跳过要起服务端的几项 |
-| `test_scripts.py` | 真的走一遍：计划任务注册/启动/停止/重启/删除、兼容性标志写/删、`config` 命令、`report` 命令、`export` 命令、`submit --dry-run`、`.bat` 分发器 | **临时任务名**、**临时注册表键**、**临时目录**。目录里的"守护"是真实源码，只是入口换成睡眠。结束时清理，并核对真实的任务和标志前后完全一致 |
+| `test_scripts.py` | 真的走一遍：计划任务注册/启动/停止/重启/删除、兼容性标志写/删、`config` 命令、`report` 命令、`export` 命令、`submit --dry-run`（默认地址有和没有两种）、`.bat` 分发器 | **临时任务名**、**临时注册表键**、**临时目录**。目录里的"守护"是真实源码，只是入口换成睡眠。结束时清理，并核对真实的任务和标志前后完全一致 |
 
 `test_scripts.py` 需要装了 WuwaTappo 才会跑安装/卸载那几项；没装会跳过它们。它不会在测试里拉起 Tappo。
 每个测试文件跑完都会删掉自己的临时目录，不在 `%TEMP%` 里留东西（新增测试文件时记得照做）。
@@ -390,8 +402,17 @@ python tests/run_all.py
   `\w` 也不一样：Python 的认 Unicode，JS 的默认只认 ASCII，所以 JS 那边写成了 `[\p{L}\p{N}_]`。
 - **JSON 里可以夹带 `"__proto__"`、`"constructor"` 这样的键**：`JSON.parse` 会把它们当成普通的自有属性，
   `Object.keys()` 看得到。只要键和值都走白名单，就不会出事；危险的是 `obj[key] += 1` 这种照着来路不明的键去写的代码。
-- **"建集合"失败不能一律吞掉**：只有"已经存在"那种失败可以当作成功，其余的（没权限之类）必须原样抛出，
-  否则下一次读写会拿一个更莫名其妙的角度失败。
+- **SDK 出错不抛异常，而是返回 `{ error }`**（`@cloudbase/node-sdk` 的 `rdb()`）：每一处读写都要检查，否则失败的读写
+  看起来就像"没有数据"。`pgStore()` 里的 `run()` 把它统一成抛出，错误码前面加 `PG`。
+- **PostgREST 一次返回的行数有上限，超了会悄悄截断**：分页时每批要的行数不能顶着上限要，否则"这一批不满"会被当成
+  "没有下一页"。`PAGE` 取 200。
+- **用 CloudBase 的 AI 工具前先看版本**：ZCode 自带的插件钉在 `@cloudbase/cloudbase-mcp@2.23.11`，不认云函数 V2——
+  建函数报"未找到指定的Namespace"，还把没有文档数据库的环境错报成有。要 2.38 及以上（临时用可以 `npm install` 到
+  `%TEMP%` 下的独立目录，再自己写十几行 MCP 客户端去调，登录凭证和插件那份是共用的）。
+- **探测网关交给函数的格式，用回显函数**：临时换上一段把 `event` / `context` 的结构回显出来的代码——只回显字段名和形状，
+  请求头、环境变量这类可能带 IP 或密钥的只报"有没有"——看完立刻换回。官方文档站搜索索引里不少链接是 404，不如实测。
+- **别在 bash 的 heredoc 里写带反斜杠的 JSON**（Windows 路径）：`\\` 会被吃成 `\`，JSON 解析报 "Bad escaped character"。
+  改用正斜杠，或者用 Node / Python 生成参数文件。
 - **urllib 的 `ProxyHandler({})` 不会出现在 opener 的 `handlers` 里**（它一个 `*_open` 方法都没有，`build_opener`
   压根不登记它），但效果是有的：默认的那个 `ProxyHandler` 被它顶掉了。要断言"不走代理"，看的是
   "没有带代理的 ProxyHandler"，而不是"有一个空的"。回环地址要走这种连接器——有的机器上系统代理不放过 `127.0.0.1`。

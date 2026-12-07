@@ -18,7 +18,8 @@ from urllib.parse import urlsplit
 
 import odds
 
-DEFAULT_URL = ""                                            # 社区服务器：部署好之后填 https://…/tappo-odds
+DEFAULT_URL = "https://exclusive-walrus-d6ew42fe4d659ab-1252942714.ap-shanghai.app.tcloudbase.com/tappo-odds"
+                                                              # 社区服务器（2026-12-07 部署在腾讯云开发上，见 server/tappo-odds/README.md）
 CONFIG_FILE = odds.EXPORT_FILE.with_name("community.json")   # 想用别的服务器：写 {"url": "https://…"}
 TIMEOUT_SEC = 20
 MAX_REPLY = 256 * 1024                                      # 服务器的回复最多读这么多字节

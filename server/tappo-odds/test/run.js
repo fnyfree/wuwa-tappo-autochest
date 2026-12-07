@@ -35,25 +35,57 @@ function make(cid, day, counts, unidentified = 0) {
 const A = '0123456789abcdef', B = 'fedcba9876543210';
 const clone = (x) => JSON.parse(JSON.stringify(x));
 
-// 内存版"数据库"：集合一开始不存在，第一次用要报"集合不存在"
+// 内存版"数据库"：文档放在 Map 里，键是编号。接口（H 组）的测试用它，存储本身（S 组）另有假的 rdb 客户端
 function memoryRaw() {
   const docs = new Map();
-  const state = { exists: false, creates: 0, calls: 0 };
-  const need = () => {
-    state.calls++;
-    if (!state.exists) {
-      const e = new Error('collection not exists');
-      e.code = 'DATABASE_COLLECTION_NOT_EXIST';
-      throw e;
-    }
-  };
+  const state = { docs };
   state.raw = {
-    createCollection: async () => { state.creates++; state.exists = true; return { requestId: 'r' }; },
-    get: async (id) => { need(); return docs.get(String(id)) || null; },
-    put: async (doc) => { need(); docs.set(String(doc._id), clone(doc)); return { updated: 1 }; },
-    remove: async (id) => { need(); return docs.delete(String(id)) ? 1 : 0; },
-    list: async (skip, limit) => { need(); return [...docs.values()].slice(skip, skip + limit).map(clone); },
+    get: async (id) => docs.get(String(id)) || null,
+    put: async (doc) => { docs.set(String(doc._id), clone(doc)); },
+    remove: async (id) => (docs.delete(String(id)) ? 1 : 0),
+    list: async (skip, limit) => [...docs.values()].slice(skip, skip + limit).map(clone),
   };
+  return state;
+}
+
+// 假的 rdb 客户端：接口形状照着 SDK 里的 postgrest-js（from / select / upsert / delete / eq / order / range / maybeSingle，
+// 可以 await）。行存在 Map 里；queries 记下每次查询的形状；fail 设了就当作数据库报的错（SDK 的习惯是返回 { error } 而不抛出）
+function fakeDb() {
+  const state = { rows: new Map(), queries: [], fail: null, table: null };
+  const run = (q) => {
+    state.queries.push(q);
+    if (state.fail) return { data: null, error: state.fail, count: null, status: 400, statusText: '' };
+    const hit = (row) => q.eq.every(([k, v]) => row[k] === v);
+    let data = null;
+    if (q.method === 'GET') {
+      let found = [...state.rows.values()].filter(hit);
+      if (q.order) found.sort((x, y) => (x[q.order] < y[q.order] ? -1 : x[q.order] > y[q.order] ? 1 : 0));
+      if (q.range) found = found.slice(q.range[0], q.range[1] + 1);
+      const pick = (row) => Object.fromEntries(Object.entries(row).filter(([k]) => q.columns.includes(k)));
+      data = q.single === 'maybe' ? (found[0] ? pick(found[0]) : null) : found.map(pick);
+    } else if (q.method === 'DELETE') {
+      data = [];
+      for (const [k, row] of state.rows) if (hit(row)) { state.rows.delete(k); data.push({ contributor: k }); }
+    } else if (q.method === 'POST') {
+      if (!q.options || q.options.onConflict !== 'contributor') throw new Error('测试里的假数据库只认"按 contributor 覆盖写"');
+      state.rows.set(q.row.contributor, clone(q.row));
+    }
+    return { data, error: null, count: null, status: 200, statusText: '' };
+  };
+  const wrap = (q) => {
+    const next = (patch) => wrap(Object.assign({}, q, patch));
+    return {
+      select: (columns) => next({ method: q.method || 'GET', columns: columns.split(',').map((c) => c.trim()) }),
+      upsert: (row, options) => next({ method: 'POST', row, options }),
+      delete: () => next({ method: 'DELETE' }),
+      eq: (column, value) => next({ eq: q.eq.concat([[column, value]]) }),
+      order: (column) => next({ order: column }),
+      range: (from, to) => next({ range: [from, to] }),
+      maybeSingle: () => next({ single: 'maybe' }),
+      then: (resolve, reject) => Promise.resolve().then(() => run(q)).then(resolve, reject),
+    };
+  };
+  state.db = { from: (table) => { state.table = table; return wrap({ table, method: null, eq: [], columns: ['*'] }); } };
   return state;
 }
 
@@ -151,13 +183,12 @@ const parsed = (r) => JSON.parse(r.body);
   });
 
   // ============================ H. 接口 ============================
-  await check('H1 还没有任何人提交：GET 返回 200、ok、0 位贡献者、全是 0；集合不存在就顺手建一个', async () => {
+  await check('H1 还没有任何人提交：GET 返回 200、ok、0 位贡献者、全是 0', async () => {
     const s = fresh();
     const r = await get(s);
     assert.strictEqual(r.statusCode, 200);
     assert.deepStrictEqual(parsed(r), { ok: true, merged: rules.sumExports(new Map()) });
     assert.ok(/application\/json/.test(r.headers['Content-Type']));
-    assert.strictEqual(mem.creates, 1);
     assert.strictEqual((await app.handle({ httpMethod: 'HEAD' }, s, NOW)).statusCode, 200);
   });
   await check('H2 POST 合法的导出：200、stored=true、汇总里有它；库里只存约定的字段 + _id + received', async () => {
@@ -174,7 +205,6 @@ const parsed = (r) => JSON.parse(r.body);
       'by_month', 'by_side', 'by_type', 'new_vs_duplicate', 'schema', 'tool', 'unidentified'].sort());
     assert.strictEqual(doc._id, A);
     assert.strictEqual(doc.received, '2026-12-08');
-    assert.strictEqual(mem.creates, 1);                        // 建过一次就够了
   });
   await check('H3 同一个人再提交：更新的一份覆盖旧的；更旧的不计（stored=false）；一模一样的算已提交', async () => {
     const older = await post(store, make(A, '2026-12-07', { rare: 1, common: 2 }));
@@ -242,30 +272,151 @@ const parsed = (r) => JSON.parse(r.body);
     delete process.env.ADMIN_KEY;
   });
 
-  // ============================ S. 存储 ============================
-  await check('S1 存储：集合不存在 → 建一次、重来一次就成功；之后不再报；别的错误原样抛出、不重试', async () => {
+  // ============================ N. 新版 HTTP 网关的入口格式 ============================
+  // 云函数 V2 的环境走新版网关：JSON 正文解析好后直接当 event（不是 JSON 的给原始字符串，空正文给 {}），
+  // 方法、地址、请求头在 context.httpContext 里，请求头名都是小写。下面按实测到的样子造事件。
+  const v2 = (method, url = '/', headers = {}) => ({ eventType: 'http', httpContext: { url, httpMethod: method, headers } });
+  await check('N1 新版网关：GET / POST / DELETE / OPTIONS / PUT，结果和旧版一样', async () => {
     const s = fresh();
-    assert.deepStrictEqual(await s.list(0, 10), []);
-    await s.put({ _id: A, x: 1 });
-    assert.deepStrictEqual(await s.get(A), { _id: A, x: 1 });
-    assert.strictEqual(await s.remove('nope'), 0);
-    assert.strictEqual(mem.creates, 1);
-    assert.strictEqual(mem.calls, 5);                          // 四个操作，加上第一次查询失败后重来的一次
-    let calls = 0;
-    const boom = new Error('network'); boom.code = 'ECONNRESET';
-    const s2 = app.makeStore({ createCollection: async () => { calls++; }, get: async () => { calls++; throw boom; },
-      put: async () => { calls++; }, remove: async () => { calls++; return 0; }, list: async () => { calls++; return []; } });
-    await assert.rejects(s2.get('x'), boom);
-    assert.strictEqual(calls, 1);                              // 不是"集合不存在"：没有去建集合，也没有重试
+    assert.deepStrictEqual(parsed(await app.handle({}, s, NOW, v2('GET', '/?x=1'))), { ok: true, merged: rules.sumExports(new Map()) });
+    const r = await app.handle(make('ffffffffffffffff', '2026-12-07', { rare: 1 }), s, NOW, v2('POST', '/', { 'content-type': 'application/json' }));
+    assert.deepStrictEqual([parsed(r).stored, parsed(r).merged.total, r.statusCode], [true, 1, 200]);
+    assert.strictEqual((await app.handle({}, s, NOW, v2('HEAD'))).statusCode, 200);
+    assert.strictEqual((await app.handle({}, s, NOW, v2('OPTIONS'))).statusCode, 204);
+    assert.strictEqual((await app.handle({}, s, NOW, v2('PUT'))).statusCode, 405);
+    assert.strictEqual((await app.handle({}, s, NOW, v2('DELETE', '/?contributor=ffffffffffffffff'))).statusCode, 403);   // 没带密钥
+    process.env.ADMIN_KEY = 's3cret';
+    try {
+      const gone = await app.handle({}, s, NOW, v2('DELETE', '/?contributor=ffffffffffffffff', { 'x-admin-key': 's3cret' }));
+      assert.deepStrictEqual(parsed(gone), { ok: true, removed: 1 });
+      assert.strictEqual(await s.get('ffffffffffffffff'), null);
+    } finally {
+      delete process.env.ADMIN_KEY;
+    }
   });
-  await check('S2 存储：建集合本身失败 → 原样抛出，不再重试', async () => {
-    const denied = new Error('denied'); denied.code = 'ACCESS_DENIED';
-    const absent = () => { const e = new Error('collection not exists'); e.code = 'DATABASE_COLLECTION_NOT_EXIST'; throw e; };
-    let gets = 0;
-    const s = app.makeStore({ createCollection: async () => { throw denied; }, get: async () => { gets++; absent(); },
-      put: async () => absent(), remove: async () => absent(), list: async () => absent() });
-    await assert.rejects(s.get('x'), denied);
-    assert.strictEqual(gets, 1);
+  await check('N2 新版网关：各种不像话的正文 → 400 / 413，带原因；库里不变', async () => {
+    const s = fresh();
+    const extra = Object.assign(make(A, '2026-12-07', { common: 5 }), { nickname: 'x' });
+    const cases = [
+      [{}, 400, '请求里没有正文'],                          // 空正文：网关交给函数的是 {}
+      ['', 400, '请求里没有正文'],
+      ['{not json', 400, '不是一个合法的 JSON'],            // 不是 JSON 的正文：网关原样给字符串
+      ['[]', 400, '不是一个 JSON 对象'],
+      [[1, 2], 400, '不是一个 JSON 对象'],
+      ['null', 400, '不是一个 JSON 对象'],
+      [extra, 400, '顶层的键和约定不一致（多了或少了）'],
+    ];
+    for (const [event, code, reason] of cases) {
+      const r = await app.handle(event, s, NOW, v2('POST'));
+      assert.deepStrictEqual([r.statusCode, parsed(r)], [code, { ok: false, reason }]);
+    }
+    const big = {};
+    for (let i = 0; i < 9000; i++) big['key' + i] = 1;       // 解析好的正文重新拼起来 100 KB 上下，超过 64 KB 的上限
+    const tooBig = await app.handle(big, s, NOW, v2('POST'));
+    assert.deepStrictEqual([tooBig.statusCode, parsed(tooBig)], [413, { ok: false, reason: '正文太大' }]);
+    assert.deepStrictEqual(await s.list(0, 10), []);
+  });
+  await check('N3 两种入口格式的转换：查询参数里的中文和特殊字符照常解出来；地址读不懂也不崩；旧格式的 base64 照旧能收', async () => {
+    const q = app.requestOf({}, { httpContext: { httpMethod: 'GET', headers: { 'x-admin-key': 'k' },
+      url: '/tappo-odds?contributor=ffffffffffffffff&note=%E4%BD%A0%E5%A5%BD%26x%3D1&empty=&dup=1&dup=2' } });
+    assert.deepStrictEqual([q.method, q.body, q.headers, q.query], ['GET', '', { 'x-admin-key': 'k' },
+      { contributor: 'ffffffffffffffff', note: '你好&x=1', empty: '', dup: '2' }]);
+    const broken = app.requestOf({}, { httpContext: { httpMethod: 'DELETE', headers: {}, url: 'http://[读不懂' } });
+    assert.deepStrictEqual([broken.method, broken.query], ['DELETE', {}]);
+    assert.strictEqual((await app.handle({}, fresh(), NOW, { httpContext: broken })).statusCode, 405);   // 上下文本身不像 HTTP 请求：当旧格式
+    const old = app.requestOf({ httpMethod: 'post', queryStringParameters: { a: '1' }, body: Buffer.from('{"b":2}').toString('base64'), isBase64Encoded: true });
+    assert.deepStrictEqual([old.method, old.query, old.body], ['POST', { a: '1' }, '{"b":2}']);
+    assert.deepStrictEqual(app.requestOf(null), { method: '', headers: {}, query: {}, body: '' });
+  });
+
+  // ============================ S. 存储（PostgreSQL） ============================
+  const stored = (id, day, counts, received = '2026-12-08') =>
+    Object.assign({ _id: id, received }, make(id, day, counts));
+  await check('S1 PostgreSQL：存进去的是一行三列（编号、收到的那天、导出的字段），读出来还原成原来的文档；覆盖写、排序、分页、删除都对', async () => {
+    const f = fakeDb();
+    const s = app.pgStore(f.db);
+    assert.strictEqual(f.table, null);                            // 没查询之前不去碰表
+    assert.strictEqual(await s.get(A), null);                     // 没有 → null
+    const doc = stored(A, '2026-12-07', { rare: 2 });
+    await s.put(doc);
+    assert.strictEqual(f.table, 'tappo_submissions');
+    const row = f.rows.get(A);
+    assert.deepStrictEqual(Object.keys(row).sort(), ['contributor', 'data', 'received']);
+    assert.strictEqual(row.contributor, A);
+    assert.strictEqual(row.received, '2026-12-08');
+    assert.deepStrictEqual(Object.keys(row.data).sort(), Object.keys(make(A, '2026-12-07', {})).sort());   // 只有导出里那 11 个字段
+    assert.deepStrictEqual(await s.get(A), doc);                  // 还原成 put 时的文档
+    assert.deepStrictEqual(f.queries.map((q) => `${q.table}:${q.method}${q.single ? '+maybeSingle' : ''}`),
+      ['tappo_submissions:GET+maybeSingle', 'tappo_submissions:POST', 'tappo_submissions:GET+maybeSingle']);
+    assert.deepStrictEqual(f.queries[2].columns.slice().sort(), ['contributor', 'data', 'received']);
+    assert.deepStrictEqual(f.queries[2].eq, [['contributor', A]]);
+    // 同一个人再存：整份替换
+    const newer = stored(A, '2026-12-08', { epic: 1 }, '2026-12-09');
+    await s.put(newer);
+    assert.strictEqual(f.rows.size, 1);
+    assert.deepStrictEqual(await s.get(A), newer);
+    assert.deepStrictEqual(f.queries[3].options, { onConflict: 'contributor' });
+    // 第二个人；列表按编号排好序，按 range 分页
+    const second = stored(B, '2026-12-08', { common: 4 }, '2026-12-09');
+    await s.put(second);
+    assert.deepStrictEqual((await s.list(0, 10)).map((d) => d._id), [A, B]);
+    let last = f.queries[f.queries.length - 1];
+    assert.deepStrictEqual([last.method, last.order, last.range, last.single], ['GET', 'contributor', [0, 9], undefined]);
+    assert.deepStrictEqual(await s.list(1, 1), [second]);
+    last = f.queries[f.queries.length - 1];
+    assert.deepStrictEqual([last.range, last.columns.slice().sort()], [[1, 1], ['contributor', 'data', 'received']]);
+    // 删除：返回删了几行
+    assert.strictEqual(await s.remove(B), 1);
+    assert.strictEqual(await s.remove(B), 0);
+    assert.strictEqual(f.queries[f.queries.length - 2].method, 'DELETE');
+    assert.strictEqual(await s.get(B), null);
+  });
+  await check('S2 PostgreSQL：数据库报错 → SDK 返回的 { error } 变成抛出（码前面加 PG）；最外层回 500，日志只有错误码和一句说明', async () => {
+    const f = fakeDb();
+    const s = app.pgStore(f.db);
+    f.fail = { message: 'permission denied for table tappo_submissions', details: 'x'.repeat(500), hint: '改一下权限', code: '42501' };
+    await assert.rejects(s.get(A), (e) => e.code === 'PG42501' && e.message === 'permission denied for table tappo_submissions');
+    await assert.rejects(s.list(0, 10), (e) => e.code === 'PG42501');
+    await assert.rejects(s.put(stored(A, '2026-12-07', { rare: 1 })), (e) => e.code === 'PG42501');
+    assert.strictEqual(f.rows.size, 0);                           // 报错的那次没有真的写进去
+    await assert.rejects(get(s), (e) => e.code === 'PG42501');    // handle 自己不兜底
+    // 最外层（serve）兜底：回 500，日志里只有错误码和 message，没有 details / hint
+    const logged = [];
+    const original = console.error;
+    console.error = (...parts) => { logged.push(parts.join(' ')); };
+    try {
+      const r = await app.serve({ httpMethod: 'GET' }, () => s);
+      assert.deepStrictEqual([r.statusCode, parsed(r)], [500, { ok: false, reason: '服务器内部错误' }]);
+      const p = await app.serve({ httpMethod: 'POST', body: JSON.stringify(make(A, '2026-12-07', { rare: 1 })) }, () => s);
+      assert.deepStrictEqual([p.statusCode, parsed(p)], [500, { ok: false, reason: '服务器内部错误' }]);
+      // 数据库正常时 serve 就是个透明的外壳
+      f.fail = null;
+      assert.strictEqual(parsed(await app.serve({ httpMethod: 'GET' }, () => s)).ok, true);
+    } finally {
+      console.error = original;
+    }
+    assert.strictEqual(logged.length, 2);
+    assert.ok(logged.every((line) => line.includes('PG42501') && line.includes('permission denied for table')));
+    assert.ok(!logged.join('\n').includes('xxxx') && !logged.join('\n').includes('改一下权限'));
+  });
+  await check('S3 PostgreSQL：接口接到它上面整条走通 —— 提交、覆盖、更旧的不计、合起来算总账、翻页', async () => {
+    const f = fakeDb();
+    const s = app.pgStore(f.db);
+    assert.deepStrictEqual(parsed(await get(s)), { ok: true, merged: rules.sumExports(new Map()) });
+    assert.strictEqual(parsed(await post(s, make(A, '2026-12-07', { rare: 2, common: 8 }, 1))).stored, true);
+    assert.strictEqual(parsed(await post(s, make(A, '2026-12-07', { rare: 1 }))).stored, false);
+    assert.strictEqual(parsed(await post(s, make(B, '2026-12-08', { epic: 3 }))).stored, true);
+    const body = parsed(await get(s));
+    assert.strictEqual(body.merged.contributors, 2);
+    assert.strictEqual(body.merged.total, 13);
+    assert.deepStrictEqual(body.merged, rules.sumExports(rules.pickLatest([await s.get(A), await s.get(B)])));
+    // 人多到要翻页：一行一行都读到，一个不少，一个不重
+    for (let i = 0; i < 450; i++) await s.put(stored(i.toString(16).padStart(16, '0'), '2026-12-07', { common: 1 }));
+    const pages = parsed(await get(s)).merged;
+    assert.strictEqual(pages.contributors, 452);
+    assert.strictEqual(pages.total, 13 + 450);
+    assert.strictEqual(f.queries[f.queries.length - 2].range[0], 200);      // 倒数第二次查询是第二页
+    assert.strictEqual(f.queries[f.queries.length - 1].range[0], 400);
   });
 
   const failed = results.filter(([, ok]) => !ok).map(([n]) => n);

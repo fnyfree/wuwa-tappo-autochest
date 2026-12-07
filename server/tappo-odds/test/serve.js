@@ -11,7 +11,6 @@ const app = require('../index');
 const port = Number(process.argv[2]) || 0;
 const memory = new Map();
 const store = app.makeStore({
-  createCollection: async () => {},
   get: async (id) => memory.get(String(id)) || null,
   put: async (doc) => { memory.set(String(doc._id), doc); },
   remove: async (id) => (memory.delete(String(id)) ? 1 : 0),

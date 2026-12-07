@@ -82,7 +82,7 @@ if NODE:
     r = subprocess.run([NODE, str(SERVER / "test" / "run.js")], capture_output=True, encoding="utf-8", timeout=120)
     lines = (r.stdout or "").strip().splitlines()
     check("N  服务端本地测试（node test/run.js）全部通过 —— " + (lines[-1] if lines else "(没有输出)"),
-          r.returncode == 0 and "FAIL" not in r.stdout and "/17 通过" in r.stdout)
+          r.returncode == 0 and "FAIL" not in r.stdout and "/21 通过" in r.stdout)
     if r.returncode or "FAIL" in r.stdout:
         print(r.stdout, r.stderr)
 else:

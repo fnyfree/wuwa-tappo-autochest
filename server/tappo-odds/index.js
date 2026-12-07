@@ -1,7 +1,7 @@
 'use strict';
 // 云函数 tappo-odds ——「社区总概率」的服务端（鸣潮 Tappo 自动开箱工具 wuwa-tappo-autochest 的配套）。
 //
-// 挂在 HTTP 访问服务上（路径 /tappo-odds）：
+// 挂在 HTTP 网关上（路径 /tappo-odds；新旧两种网关交给函数的格式都认，见 requestOf）：
 //   GET      大家合在一起的总概率（JSON）
 //   POST     提交一份去敏导出（python tappo.py submit 发来的）。校验通过才存；每个贡献者只留
 //            最新的一份，同一个人再提交就覆盖上一次的
@@ -10,19 +10,19 @@
 // 存的只有导出里约定的那 11 个字段，外加收到的那一天（received）。不记 IP、不记请求头。
 // 校验与合并的规则在 rules.js，和工具里的 odds.py 一致。
 //
-// 数据库只用到下面这几个方法（store），测试里换成内存版：
+// 数据存在这个环境的 PostgreSQL 里（表 tappo_submissions，建表语句在 schema.sql），用 @cloudbase/node-sdk
+// 的 rdb() 读写。对上只暴露下面这几个方法（store），测试里换成内存版：
 //   get(贡献者编号)        → 那个人的文档，没有就 null
 //   put(文档)              → 按 _id 整份替换，没有就新建
 //   remove(贡献者编号)     → 删掉，返回删了几条
-//   list(跳过几条, 取几条) → 文档数组
-//   ensureCollection()     → 集合不存在就建一个
+//   list(跳过几条, 取几条) → 按编号排好序的文档数组
 
 const crypto = require('crypto');
 const rules = require('./rules');
 
-const COLLECTION = 'tappo_submissions';
+const TABLE = 'tappo_submissions';
 const MAX_BODY = 64 * 1024;      // 一份导出不到 4 KB
-const PAGE = 1000;               // 数据库一次最多取这么多条
+const PAGE = 200;                // 每次读这么多行。不取整千：服务端对一次返回的行数有上限，要得太多会被悄悄截断
 
 function reply(code, obj, headers) {
   return { statusCode: code,
@@ -30,57 +30,53 @@ function reply(code, obj, headers) {
     body: JSON.stringify(obj) };
 }
 
-// 集合要先建才能写。第一次遇到"集合不存在"就建一个再重来一次
+// 存储的统一形状就是上面那四个方法。这里只包一层：编号一律当字符串，get 拿不到时统一成 null
 function makeStore(raw) {
-  let present = false;
-  const text = (e) => `${e && e.code} ${e && e.message}`;
-  const missing = (e) => /COLLECTION_NOT_EXIST/i.test(text(e));
-  const ensureCollection = async () => {
-    if (present) return;
-    try {
-      await raw.createCollection();
-    } catch (e) {
-      // 别的实例刚好也建了一次：这种"已经存在"不算错。其余的建不出来就原样报错，不假装建成了
-      if (!/ALREADY|COLLECTION_EXIST/i.test(text(e))) throw e;
-    }
-    present = true;
-  };
-  const guarded = async (fn) => {
-    try {
-      return await fn();
-    } catch (e) {
-      if (!missing(e)) throw e;
-      present = false;
-      await ensureCollection();
-      return fn();
-    }
-  };
   return {
-    async get(id) {
-      const doc = await guarded(() => raw.get(id));
-      return doc || null;
-    },
-    put: (doc) => guarded(() => raw.put(doc)),
+    get: async (id) => (await raw.get(String(id))) || null,
+    put: (doc) => raw.put(doc),
     async remove(id) {
-      return Number(await guarded(() => raw.remove(id))) || 0;
+      return Number(await raw.remove(String(id))) || 0;
     },
-    list: (skip, limit) => guarded(() => raw.list(skip, limit)),
-    ensureCollection,
+    list: (skip, limit) => raw.list(skip, limit),
   };
 }
 
-// 云开发里的实现（@cloudbase/node-sdk）。用到时才 require：本地测试不装这个依赖
+// PostgreSQL 里的实现。rdb() 的用法和 Supabase 的 postgrest-js 一样；表有三列：
+// contributor（主键）、received（收到的那一天）、data（导出里那 11 个字段，jsonb）。
+// 读出来时还原成 { _id, …导出的字段, received }，和交给 put 的文档一个样
+function pgStore(db) {
+  const COLUMNS = 'contributor, received, data';
+  const from = () => db.from(TABLE);
+  // 这个 SDK 出错时不抛异常，而是返回 { error }：这里改成抛出，错误码前面加上 "PG"，交给上层按失败处理
+  const run = async (query) => {
+    const { data, error } = await query;
+    if (error) {
+      const e = new Error(String((error && error.message) || '数据库操作失败').slice(0, 300));   // 只带 message
+      e.code = 'PG' + ((error && error.code) || '');
+      throw e;
+    }
+    return data;
+  };
+  const toDoc = (row) => (row ? Object.assign({ _id: row.contributor }, row.data, { received: row.received }) : null);
+  return makeStore({
+    get: async (id) => toDoc(await run(from().select(COLUMNS).eq('contributor', id).maybeSingle())),
+    put: async (doc) => {
+      const data = {};
+      for (const [key, value] of Object.entries(doc)) if (key !== '_id' && key !== 'received') data[key] = value;
+      await run(from().upsert({ contributor: doc._id, received: doc.received, data }, { onConflict: 'contributor' }));
+    },
+    remove: async (id) => ((await run(from().delete().eq('contributor', id).select('contributor'))) || []).length,
+    list: async (skip, limit) =>
+      ((await run(from().select(COLUMNS).order('contributor').range(skip, skip + limit - 1))) || []).map(toDoc),
+  });
+}
+
+// 云开发里的实现（@cloudbase/node-sdk 4.x）。用到时才 require：本地测试不装这个依赖。
+// 云函数 V2 不自动下发密钥：SDK 自己从环境变量 TCB_ENV、CLOUDBASE_APIKEY 读环境 ID 和密钥（见 README）
 function openDb() {
   const cloud = require('@cloudbase/node-sdk');
-  const db = cloud.init({ env: cloud.SYMBOL_CURRENT_ENV }).database();
-  const col = () => db.collection(COLLECTION);
-  return makeStore({
-    createCollection: () => db.createCollection(COLLECTION),
-    get: async (id) => (await col().doc(id).get()).data[0],
-    put: async (doc) => col().doc(doc._id).set(doc),
-    remove: async (id) => (await col().doc(id).remove()).deleted,
-    list: async (skip, limit) => (await col().skip(skip).limit(limit).get()).data || [],
-  });
+  return pgStore(cloud.init({ env: cloud.SYMBOL_CURRENT_ENV }).rdb());
 }
 
 async function totals(store) {
@@ -99,35 +95,57 @@ function header(event, name) {
   return key === undefined ? '' : String(headers[key]);
 }
 
+// 两种网关的入口格式统一成一个请求对象 { method, headers, query, body }：
+//   旧版 HTTP 访问服务：event = { httpMethod, headers, queryStringParameters, body, isBase64Encoded }
+//   新版 HTTP 网关（云函数 V2 的环境）：JSON 正文解析好后直接当 event 交过来（不是 JSON 的给原始字符串），
+//     方法、地址、请求头在 context.httpContext = { httpMethod, url, headers } 里，查询参数要从 url 里取
+function requestOf(event, context) {
+  const http = context && context.httpContext;
+  if (http && typeof http.httpMethod === 'string') {
+    let body = '';
+    if (typeof event === 'string') body = event;
+    else if (event && typeof event === 'object' && Object.keys(event).length) body = JSON.stringify(event);
+    const query = {};
+    try {
+      for (const [k, v] of new URL(String(http.url || '/'), 'http://localhost').searchParams) query[k] = v;
+    } catch (e) { /* 地址读不懂就当没有查询参数 */ }
+    return { method: http.httpMethod.toUpperCase(), headers: http.headers || {}, query, body };
+  }
+  const e = event && typeof event === 'object' ? event : {};
+  let body = typeof e.body === 'string' ? e.body : '';
+  if (e.isBase64Encoded) body = Buffer.from(body, 'base64').toString('utf8');
+  return { method: String(e.httpMethod || '').toUpperCase(), headers: e.headers || {}, query: e.queryStringParameters || {}, body };
+}
+
 // 管理密钥的比较不因第一个不同的字符提前返回（时长一样）
 function sameSecret(given, expected) {
   const a = Buffer.from(given), b = Buffer.from(expected);
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
-async function adminRemove(event, store) {
+async function adminRemove(req, store) {
   const expected = process.env.ADMIN_KEY || '';
-  const id = String((event.queryStringParameters && event.queryStringParameters.contributor) || '');
-  if (!expected || !sameSecret(header(event, 'x-admin-key'), expected)) {
+  const id = String((req.query && req.query.contributor) || '');
+  if (!expected || !sameSecret(header(req, 'x-admin-key'), expected)) {
     return reply(403, { ok: false, reason: '需要管理密钥' });
   }
   if (!/^[0-9a-f]{16}$/.test(id)) return reply(400, { ok: false, reason: 'contributor 不对' });
   return reply(200, { ok: true, removed: await store.remove(id) });
 }
 
-async function handle(event, store, now = Date.now()) {
-  const method = String((event && event.httpMethod) || '').toUpperCase();
+async function handle(event, store, now = Date.now(), context) {
+  const req = requestOf(event, context);
+  const method = req.method;
   if (method === 'OPTIONS') return { statusCode: 204, headers: { Allow: 'GET, POST, DELETE, OPTIONS' } };
   // GET 和 POST 的回复都是 { ok, merged（汇总）, stored（仅 POST：这份数据有没有被采用） }
   if (method === 'GET' || method === 'HEAD') return reply(200, { ok: true, merged: await totals(store) });
-  if (method === 'DELETE') return adminRemove(event, store);
+  if (method === 'DELETE') return adminRemove(req, store);
   if (method !== 'POST') {
     return reply(405, { ok: false, reason: '只接受 GET 和 POST' }, { Allow: 'GET, POST' });
   }
 
-  let body = event.body;
-  if (typeof body !== 'string') return reply(400, { ok: false, reason: '请求里没有正文' });
-  if (event.isBase64Encoded) body = Buffer.from(body, 'base64').toString('utf8');
+  const body = req.body;
+  if (!body) return reply(400, { ok: false, reason: '请求里没有正文' });
   if (Buffer.byteLength(body, 'utf8') > MAX_BODY) return reply(413, { ok: false, reason: '正文太大' });
   let obj;
   try {
@@ -149,15 +167,21 @@ async function handle(event, store, now = Date.now()) {
   return reply(200, { ok: true, stored, merged: await totals(store) });
 }
 
-exports.main = async (event, context) => {
+// 最外面的一层：不管里面怎么失败，都回 500。日志里只记错误码和一句说明（不记 details / hint），不记提交内容
+async function serve(event, open, context) {
   try {
-    return await handle(event, openDb());
+    return await handle(event, open(), undefined, context);
   } catch (e) {
-    console.error('[tappo-odds] 失败：', (e && e.code) || '', (e && e.message) || e);   // 不打印提交内容
+    console.error('[tappo-odds] 失败：', (e && e.code) || '', String((e && e.message) || e).slice(0, 300));
     return reply(500, { ok: false, reason: '服务器内部错误' });
   }
-};
+}
+
+exports.main = (event, context) => serve(event, openDb, context);
 
 exports.handle = handle;
+exports.requestOf = requestOf;
 exports.makeStore = makeStore;
+exports.pgStore = pgStore;
+exports.serve = serve;
 exports.reply = reply;

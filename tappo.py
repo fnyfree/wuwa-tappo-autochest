@@ -36,7 +36,7 @@ if os.name != "nt":
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 TASK_NAME = "WuwaTappoAutoChest"
 # RUNASINVOKER 兼容性标志：WuwaTappo.exe 的清单要求管理员权限，提权启动会丢掉调试端口、守护也管不了它。
 # 这个标志让它按普通权限启动。这是本工具对系统的两处改动之一（另一处是开机自启任务）

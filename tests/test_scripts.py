@@ -300,12 +300,25 @@ try:
           and "已导出" in out and "没有账号、时间戳、物品名、路径" in out
           and not (BOX / "tappo_export.json.tmp").exists())
 
-    # ---- S9f 社区总概率：没配地址就明说怎么配；--dry-run 只显示、不联网、不写任何文件 ----
+    # ---- S9f 社区总概率：默认地址填好了 → --dry-run 列的就是它、不发送；把默认地址清空 → 没配地址就明说怎么配 ----
+    # 两条都不联网：community 命令只在默认地址清空之后才跑（它没有 --dry-run，地址有效就会真的去请求）
     code, out = cli_run("submit", "--dry-run")
-    code2, out2 = cli_run("community")
-    check("S9f 还没有配置社区服务器的地址：submit / community 说明怎么配置（提到 server/tappo-odds）、退出码 1，不联网",
-          code == 1 and code2 == 1 and "还没有配置社区服务器的地址" in out and "server/tappo-odds" in out
-          and "还没有配置社区服务器的地址" in out2)
+    mod = sys.modules["community"]                       # 沙箱里的 tappo.py 刚用过的那个 community 模块
+    default_url = mod.DEFAULT_URL
+    check("S9f 默认的社区服务器地址是 https、以 /tappo-odds 结尾、过得了地址检查；submit --dry-run 列的就是它，没有发送",
+          default_url.startswith("https://") and default_url.endswith("/tappo-odds")
+          and mod.check_url(default_url) == (default_url, None)
+          and code == 0 and f"  地址  {default_url}" in out and "没有发送任何东西" in out
+          and not (BOX / "community.json").exists())
+    mod.DEFAULT_URL = ""                                 # 只改内存里的这份：模拟"还没配置地址"
+    try:
+        code, out = cli_run("submit", "--dry-run")
+        code2, out2 = cli_run("community")
+        check("S9f2 没有配置社区服务器的地址：submit / community 说明怎么配置（提到 server/tappo-odds）、退出码 1，不联网",
+              code == 1 and code2 == 1 and "还没有配置社区服务器的地址" in out and "server/tappo-odds" in out
+              and "还没有配置社区服务器的地址" in out2)
+    finally:
+        mod.DEFAULT_URL = default_url
     code, out = cli_run("submit", "--dry-run", "--to", "https://example.invalid/tappo-odds")
     try:
         shown = json.loads(out.split("\n以上就是要发送的全部内容")[0].split("\n\n")[-1])
