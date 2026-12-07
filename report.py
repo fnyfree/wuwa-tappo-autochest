@@ -17,6 +17,7 @@ import re
 from datetime import datetime, timedelta
 from pathlib import Path
 
+import odds
 import rewards
 
 HERE = Path(__file__).resolve().parent
@@ -88,16 +89,12 @@ def build(history, registry, counts, now=None, days=DAYS):
     alias = (registry or {}).get("alias") or {}
 
     def resolve(key):
-        # 只在弹窗里见过的物品记成 img:<图片路径>；后来查到它是谁时，alias 里有对照
-        if isinstance(key, str) and key.startswith("img:") and key[4:] in alias:
-            return alias[key[4:]]
-        return key if isinstance(key, str) and key else None
+        return rewards.resolve_key(key, alias)
 
     def info_of(key):
-        item = dict(items.get(key) or {})
-        if not item.get("type") and ":" in key and not key.startswith("img:"):
-            item["type"] = key.split(":", 1)[0]
-        return item
+        return rewards.item_info(key, items)
+
+    odds_total = odds.tally(history, registry)          # 爆率用全部记录算，不受上面这个窗口限制
 
     by_day = {}
     for r in history:
@@ -162,6 +159,7 @@ def build(history, registry, counts, now=None, days=DAYS):
     return {
         "now": today, "days": days_list, "per_day": per_day, "total": total, "items": ordered,
         "distinct": len(agg), "today": per_day[-1], "timeline": timeline, "alias": alias, "items_map": items,
+        "odds": odds_total,
         "has_data": bool(history) or any(c["total"] for c in per_day),
     }
 
@@ -231,6 +229,11 @@ ol.timeline .side {width:20px; flex:none; color:var(--muted);}
 .item.r-rare {border-left-color:var(--rare);} .item.r-epic {border-left-color:var(--epic);}
 footer {color:var(--muted); font-size:12.5px; margin-top:44px; line-height:1.8;}
 .empty {padding:28px 16px; text-align:center; color:var(--muted);}
+.oddsbar {display:flex; height:18px; border-radius:9px; overflow:hidden; background:var(--none); margin:4px 0 14px;}
+.oddsbar i {display:block; height:100%;}
+.dot {display:inline-block; width:11px; height:11px; border-radius:3px; margin-right:8px; vertical-align:-1px;}
+.panel h3 {font-size:15px; margin:22px 0 8px; color:var(--muted);}
+.panel p.sub {margin:0 0 10px;}
 """
 
 
@@ -304,6 +307,57 @@ def _mini_bar(cell):
     return f'<span class="mini">{segs}</span>'
 
 
+def _odds_section(t):
+    """爆率统计：按颜色（稀有度）的占比和置信区间，再按类型、左右箱各拆一次。数字来自 odds.py"""
+    if not t["total"]:
+        return '<div class="panel empty">要等记录功能记下第一箱认出内容的开箱，才有比例可算。</div>'
+    n = t["total"]
+    intro = f"基于 {n:,} 箱认出内容的开箱"
+    if t["unidentified"]:
+        intro += f"（另有 {t['unidentified']:,} 箱没认出内容，不计入）"
+    if n < odds.SMALL_SAMPLE:
+        intro += f"。样本还少（不到 {odds.SMALL_SAMPLE} 箱），数字波动会很大"
+    out = [f'<div class="panel"><p class="sub">{esc(intro)}。区间是 95% 置信区间：样本越多越窄。</p>']
+    out.append('<div class="oddsbar">' + "".join(
+        f'<i style="width:{100 * t["rarity"][r] / n:.2f}%;background:var(--{r})"></i>' for r in odds.ORDER if t["rarity"].get(r))
+        + "</div>")
+    out.append('<table><thead><tr><th>颜色</th><th class="n">箱数</th><th class="n">占比</th>'
+               '<th class="n">95% 区间</th><th class="n">平均多少箱出一个</th></tr></thead><tbody>')
+    for r in odds.rows(t["rarity"]):
+        out.append(f'<tr><td class="n"><span class="dot" style="background:var(--{r["rarity"]})"></span>'
+                   f'{odds.label(r["rarity"])}</td><td class="n">{r["n"]:,}</td>'
+                   f'<td class="n">{odds.pct(r["p"])}</td><td class="n">{odds.pct(r["lo"])} ~ {odds.pct(r["hi"])}</td>'
+                   f'<td class="n">{r["every"]}</td></tr>')
+    out.append("</tbody></table>")
+
+    out.append('<h3>按类型</h3><table><thead><tr><th>类型</th><th class="n">箱数</th><th class="n">占全部</th>'
+               + "".join(f'<th class="n">{odds.COLORS[r]}</th>' for r in odds.ORDER) + "</tr></thead><tbody>")
+    for typ in odds.TYPES:
+        counts = t["type"].get(typ)
+        if not counts:
+            continue
+        m = sum(counts.values())
+        out.append(f'<tr><td class="n">{rewards.TYPE_LABELS[typ]}</td><td class="n">{m:,}</td>'
+                   f'<td class="n">{odds.pct(m / n)}</td>'
+                   + "".join(f'<td class="n">{odds.pct(counts.get(r, 0) / m)}</td>' for r in odds.ORDER) + "</tr>")
+    out.append("</tbody></table>")
+
+    out.append('<h3>左箱 / 右箱</h3><table><thead><tr><th>位置</th><th class="n">箱数</th>'
+               + "".join(f'<th class="n">{odds.COLORS[r]}</th>' for r in odds.ORDER) + "</tr></thead><tbody>")
+    for side in odds.SIDES:
+        counts = t["side"][side]
+        if not counts:
+            continue
+        m = sum(counts.values())
+        out.append(f'<tr><td class="n">{"左箱" if side == "left" else "右箱"}</td><td class="n">{m:,}</td>'
+                   + "".join(f'<td class="n">{odds.pct(counts.get(r, 0) / m)}</td>' for r in odds.ORDER) + "</tr>")
+    out.append("</tbody></table>")
+    out.append('<p class="sub" style="margin-top:14px">表头的 金 / 紫 / 蓝 / 绿 = 史诗 / 稀有 / 精良 / 普通。'
+               '想把自己的数据算进大家的总概率：运行 <code>python tappo.py export</code>，它只导出这里的汇总数字。</p>')
+    out.append("</div>")
+    return "".join(out)
+
+
 def render(data):
     total, per_day, today = data["total"], data["per_day"], data["today"]
     start, end = per_day[0]["date"], per_day[-1]["date"]
@@ -344,6 +398,9 @@ def render(data):
         out.append(f'<span><i style="background:var(--{r})"></i>{rewards.RARITY_LABELS[r]}</span>')
     out.append('<span><i style="background:var(--unknown)"></i>开了但没认出</span>')
     out.append('<span><i style="background:var(--none)"></i>当时还没有记录功能（只有数量）</span></div></div>')
+
+    out.append('<h2>爆率统计</h2>')
+    out.append(_odds_section(data["odds"]))
 
     out.append('<h2>每天开了什么</h2><div class="panel"><table><thead><tr>'
                '<th>日期</th><th>开箱</th><th>左 / 右</th><th>构成</th><th>物品</th></tr></thead><tbody>')
@@ -389,9 +446,7 @@ def render(data):
     out.append('<h2>最近的开箱</h2><div class="panel">')
     rows = []
     for r in data["timeline"]:
-        key = r.get("item")
-        if isinstance(key, str) and key.startswith("img:") and key[4:] in data["alias"]:
-            key = data["alias"][key[4:]]
+        key = rewards.resolve_key(r.get("item"), data["alias"])
         info = data["items_map"].get(key) or {} if key else {}
         rarity = rarity_of(info) or "unknown"
         tag = "新增" if r.get("new") is True else ("重复" if r.get("new") is False else "")

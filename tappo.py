@@ -8,6 +8,7 @@
     python tappo.py log [-n 行数] [-f]  看日志（-f 持续跟踪，Ctrl+C 退出）
     python tappo.py stats [天数]         每天开了多少箱、周期踩得准不准
     python tappo.py report               生成开箱战报网页（每天开了什么）并用浏览器打开
+    python tappo.py export [--stdout]    去敏导出爆率统计（只有汇总数字，可以公开）
     python tappo.py config [set|unset]  查看 / 修改 config.json
     python tappo.py update              Tappo 官方更新卡住时一键完成（需要点一次 UAC）
     python tappo.py run [--once]        前台运行守护，看实时输出（调试用）
@@ -33,7 +34,7 @@ if os.name != "nt":
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 TASK_NAME = "WuwaTappoAutoChest"
 # RUNASINVOKER 兼容性标志：WuwaTappo.exe 的清单要求管理员权限，提权启动会丢掉调试端口、守护也管不了它。
 # 这个标志让它按普通权限启动。这是本工具对系统的两处改动之一（另一处是开机自启任务）
@@ -528,6 +529,37 @@ def cmd_report(args):
     return 0
 
 
+def cmd_export(args):
+    """去敏导出：把爆率统计的汇总数字写成一个可以公开的文件"""
+    import odds
+    import rewards
+    try:
+        contributor = odds.ensure_contributor()          # 第一次导出：生成编号并记进物品表
+    except OSError as e:
+        fail(f"物品表写不进去，没法保存贡献者编号：{e}")
+    history, registry = rewards.load_history(), rewards.load_registry()
+    t = odds.tally(history, registry)
+    text = json.dumps(odds.export_from_tally(t, contributor, __version__), ensure_ascii=False, indent=1)
+    if args.stdout:
+        info(text)
+        return 0
+    tmp = odds.EXPORT_FILE.with_name(odds.EXPORT_FILE.name + ".tmp")      # 和别的数据文件一样：先写临时文件再替换
+    try:
+        tmp.write_text(text + "\n", encoding="utf-8")
+        os.replace(tmp, odds.EXPORT_FILE)
+    except OSError as e:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        fail(f"写入失败：{e}")
+    ok(f"已导出：{odds.EXPORT_FILE}")
+    for line in odds.text_lines(t) + odds.month_lines(t):
+        info(line)
+    info("\n文件里只有这些汇总数字和一个随机的贡献者编号：没有账号、时间戳、物品名、路径。")
+    return 0
+
+
 def parse_config_value(text):
     low = text.strip().lower()
     if low in ("true", "yes", "on"):
@@ -590,6 +622,9 @@ def main(argv=None):
     p = sub.add_parser("report", help="生成开箱战报网页（每天开了什么），并用浏览器打开")
     p.add_argument("--no-open", action="store_true", help="只生成，不打开浏览器")
     p.set_defaults(func=cmd_report)
+    p = sub.add_parser("export", help="去敏导出爆率统计（只有汇总数字，可以公开）")
+    p.add_argument("--stdout", action="store_true", help="只打印 JSON，不写文件")
+    p.set_defaults(func=cmd_export)
     p = sub.add_parser("config", help="查看 / 修改 config.json")
     p.add_argument("action", nargs="?", choices=["set", "unset"], help="set 需要再跟「键 值」，unset 跟「键」")
     p.add_argument("key", nargs="?", help="配置项名称，见 python tappo.py config")

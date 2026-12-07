@@ -64,7 +64,7 @@ BOX = Path(tempfile.mkdtemp(prefix="tappo_sandbox_"))
 (BOX / "scripts").mkdir()
 for f in (ROOT / "scripts").glob("*.ps1"):
     shutil.copy(f, BOX / "scripts" / f.name)
-for name in ("cdp.py", "tappo.py", "tappo.bat", "rewards.py", "report.py"):
+for name in ("cdp.py", "tappo.py", "tappo.bat", "rewards.py", "report.py", "odds.py"):
     shutil.copy(ROOT / name, BOX / name)
 src = (ROOT / "tappo_autochest.py").read_text(encoding="utf-8")
 entry = 'if __name__ == "__main__":\n    main()'
@@ -263,6 +263,30 @@ try:
           code == 0 and "<h1>" in page and "还没有开箱记录" in out and "战报已生成" in out)
     check("S9c 查看战报.bat 是纯 ASCII，调用 tappo.bat report；没有残留的临时文件",
           launcher.isascii() and b'tappo.bat" report' in launcher and not (BOX / "tappo_report.html.tmp").exists())
+
+    # ---- S9d 去敏导出：export 命令（沙箱里没有开箱记录 → 全 0）----
+    KEYS = {"schema", "tool", "generated", "contributor", "recorded", "unidentified", "rarity",
+            "by_type", "by_side", "new_vs_duplicate", "by_month"}
+    code, out = cli_run("export", "--stdout")
+    try:
+        exported = json.loads(out)
+    except ValueError:
+        exported = None
+    items_path = BOX / "tappo_items.json"
+    items_file = json.loads(items_path.read_text(encoding="utf-8")) if items_path.exists() else {}
+    check("S9d export --stdout：只打印 JSON——键就是约定的那 11 个、数字全是 0、工具版本是本版本；编号记进物品表；不写导出文件",
+          code == 0 and isinstance(exported, dict) and set(exported) == KEYS
+          and exported["recorded"] == 0 and exported["rarity"] == {}
+          and exported["tool"] == f"wuwa-tappo-autochest {cli.__version__}"
+          and len(exported["contributor"]) == 16 and exported["contributor"] == items_file.get("contributor")
+          and not (BOX / "tappo_export.json").exists())
+    code, out = cli_run("export")
+    export_path = BOX / "tappo_export.json"
+    written = json.loads(export_path.read_text(encoding="utf-8")) if export_path.exists() else None
+    check("S9e export：写 tappo_export.json（编号和上一次相同）、不留 .tmp，终端上打出说明",
+          code == 0 and isinstance(written, dict) and written == exported
+          and "已导出" in out and "没有账号、时间戳、物品名、路径" in out
+          and not (BOX / "tappo_export.json.tmp").exists())
 finally:
     clean = cleanup()
 

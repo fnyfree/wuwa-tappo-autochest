@@ -349,7 +349,8 @@ for tag in ("div", "table", "tr", "td", "main", "svg", "ol", "li", "span", "deta
         balanced = False
         break
 check("P2c 正常页面：汇总卡的数字、今天的行、每日 30 行、时间线都对得上，标签全部配对",
-      balanced and '<div class="num">182</div>' in page and "左 88・右 94" in page and page.count("<tr") == 31
+      balanced and '<div class="num">182</div>' in page and "左 88・右 94" in page
+      and page.count("<tr") == 31 + 11           # 每日 30 行 + 表头，再加爆率统计那三张表里的 11 行
       and 'tr class="today"' in page and "12-05" in page and page.count('<ol class="timeline">') == 1
       and page.count('<li><span class="t">') == 6 and "记录功能自 2026-12-05 01:00 起生效" in page
       and "当时还没有记录功能" in page and "开出 3 次" in page and '<span class="badge new">新</span>' in page)
@@ -365,6 +366,29 @@ check("P2e 柱状图：窗口里每个日子都有柱（没开箱的日子画一
       and "12-04：95 箱（未记录内容 95）" in chart
       and "12-05：84 箱（稀有 2，没认出 1，未记录内容 81）" in chart
       and "上限 96 箱" in page)
+
+# ============================ P. 爆率统计 ============================
+import odds
+
+od = data["odds"]
+check("P2f 爆率统计用的是全部记录，不受 30 天窗口限制：窗口外那一箱（11-01 的稀有配件）也算进去",
+      od["total"] == 6 and od["rarity"] == {"rare": 3, "common": 3} and od["unidentified"] == 1
+      and data["total"]["identified"] == 5 and sorted(od["month"]) == ["2026-11", "2026-12"]
+      and od["side"] == {"left": {"rare": 2, "common": 1}, "right": {"rare": 1, "common": 2}})
+page = report.render(data)
+sec = page[page.index("<h2>爆率统计</h2>"):page.index("<h2>每天开了什么</h2>")]
+check("P2g 网页里的「爆率统计」：排在每日开箱之后；写明箱数和样本还少的提醒；四种颜色各一行（箱数/占比/区间/平均多少箱出一个）",
+      page.index("<h2>每日开箱</h2>") < page.index("<h2>爆率统计</h2>") < page.index("<h2>每天开了什么</h2>")
+      and "基于 6 箱认出内容的开箱（另有 1 箱没认出内容，不计入）。样本还少（不到 200 箱），数字波动会很大" in sec
+      and sec.count('<span class="dot"') == 4 and sec.count("<table>") == 3
+      and "金（史诗）" in sec and "绿（普通）" in sec and "50.00%" in sec and "约 2.0 箱" in sec
+      and "0.00% ~ 39.03%" in sec
+      and '<div class="oddsbar">' in sec and "按类型" in sec and "左箱 / 右箱" in sec
+      and "python tappo.py export" in sec)
+check("P2h 一箱都没认出内容时这一节只给一句说明；样本够了（200 箱以上）就不再提醒样本少",
+      "要等记录功能记下第一箱认出内容的开箱" in report._odds_section(odds.tally([], {}))
+      and "样本还少" not in report._odds_section(odds.tally(
+          [{"ts": ts(7, 1), "side": "left", "item": "accessory:accessory_1000"}] * 200, registry)))
 
 # ============================ P. 日志计数 ============================
 LOG = _tmp / "daemon.log"

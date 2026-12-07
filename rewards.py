@@ -127,6 +127,22 @@ def image_path(url):
     return path.lower()
 
 
+def resolve_key(key, alias):
+    """记录里的物品键 → 正式键。只在弹窗里见过的物品记成 img:<图片路径>，
+    后来查到它是谁时，物品表的 alias（图片路径 → 物品键）里有对照"""
+    if isinstance(key, str) and key.startswith("img:"):
+        return alias.get(key[4:]) or key
+    return key if isinstance(key, str) and key else None
+
+
+def item_info(key, items):
+    """物品键 → 它的已知信息（登记表里的那一份；类型缺了就从物品键里推）"""
+    item = dict((items or {}).get(key) or {})
+    if not item.get("type") and ":" in key and not key.startswith("img:"):
+        item["type"] = key.split(":", 1)[0]
+    return item
+
+
 def normalize_popup(popup):
     """弹窗快照 → {path, src, type, rarity, new, key}；什么都没有返回 None"""
     if not isinstance(popup, dict):

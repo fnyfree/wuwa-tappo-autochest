@@ -4,6 +4,7 @@
 
 - [架构一览](#架构一览)
 - [守护是怎么工作的](#守护是怎么工作的)
+- [爆率统计与去敏导出](#爆率统计与去敏导出)
 - [CDP 客户端](#cdp-客户端)
 - [脚本与系统改动](#脚本与系统改动)
 - [几个硬约定](#几个硬约定)
@@ -19,10 +20,12 @@
   tappo.py（CLI，双击的 .bat 也调用它）                  │ Chrome DevTools 协议
     ├─ install / uninstall  ──▶ 注册表值 + 计划任务       │ ws://127.0.0.1:9223
     ├─ start / stop / restart ─▶ scripts\daemon.ps1     ▼
-    ├─ status / log / stats / report / config   WuwaTappo（Tauri + WebView2）
+    ├─ status / log / stats / report / export   WuwaTappo（Tauri + WebView2）
     └─ update ──▶ scripts\apply_update*.ps1     宠物页面 http://tauri.localhost/#/
                                                     │
                               每次开箱 ─▶ rewards.py（记下开了什么）─▶ report.py（战报网页）
+                                                                          │
+                                    odds.py（纯计算：占比、置信区间、去敏导出、合并时的校验）
 ```
 
 | 文件 | 职责 |
@@ -31,12 +34,14 @@
 | `cdp.py` | DevTools 协议客户端：找一个可用的回环地址、从调试端口上的多个页面里挑出宠物页、收发命令。自带一个标准库 WebSocket 实现 |
 | `rewards.py` | 开箱奖励：点击前后收集页面自己发出的那条开箱请求的响应（调试连接的 Network 域只在那一小段里开着）和奖励弹窗，查出物品中文名，把每次开箱追加到 `tappo_history.jsonl`，物品信息记在 `tappo_items.json` |
 | `report.py` | 开箱战报：把开箱记录、物品表和日志里的数量汇成一张离线网页 `tappo_report.html`。守护每次开箱后刷新它（文件已存在才刷新） |
+| `odds.py` | 爆率统计：小计、Wilson 置信区间、去敏导出的构造、合并多份导出时的校验与相加。**纯计算**：不读文件、不联网、自己不写任何东西（贡献者编号是让 `rewards.save_registry` 写的） |
 | `tappo.py` | 命令行入口。读系统现状（只读）、写/删兼容性标志（它唯一自己写注册表的地方）、调用 `scripts/` |
 | `scripts/common.ps1` | 找 `pythonw.exe`、找 `WuwaTappo.exe`、找/停本目录的守护 |
 | `scripts/daemon.ps1` | 计划任务的注册/删除、守护的启停。守护能通过任务启动就通过任务（这样任务计划的"失败自动重启"才管得到它） |
 | `scripts/start_tappo.ps1` | 带调试端口启动 Tappo。先检查兼容性标志，没有就拒绝（否则会弹 UAC 且带不上端口） |
 | `scripts/apply_update*.ps1` | 官方更新卡住时的修复，分非提权和提权两段 |
 | `tools/scan_bundle.py` | Tappo 更新后核对前端依赖（只读） |
+| `tools/merge_stats.py` | 把大家导出的 `tappo_export.json` 合起来算总概率：逐份校验、去重、相加。只读输入文件，只写命令行里指定的 `--out` / `--md` |
 
 ## 守护是怎么工作的
 
@@ -117,6 +122,38 @@
 等哪次同时拿到接口字段，再并进正式条目（`tappo_items.json` 里的 `alias` 是图片路径 → 物品键的对照，旧记录靠它归位）。
 任何一步出错都只写一行日志：**开箱已经完成，记录只是附带品**。`rewards.py` 是用到时才导入的，它坏了守护照常开箱。
 
+### 爆率统计与去敏导出
+
+`odds.py` 只做纯计算：输入是"一批开箱记录 + 物品表"或者"一份汇总"，输出是数字。它不读文件、不联网。
+三处用它：`report.py` 的「爆率统计」一节、`tappo.py export`、`tools/merge_stats.py`。
+
+- **口径**：`tally()` 把记录数成 `{total, unidentified, rarity, type, side, new, duplicate, month}`。
+  一条记录算"认出了内容"，条件是物品键（经物品表的 `alias` 归位）能查到已知的类型和稀有度；否则计入
+  `unidentified`，不参与任何比例。没有左右侧的记录（坏行）整条不算。时刻缺失或离谱的归到月份 `unknown`。
+- **Wilson 95% 区间**：`wilson(k, n)` 是闭式公式，端点夹到 [0, 1]，并保证包住占比本身
+  （全中 / 全不中时，浮点误差会让端点比占比差出去一丁点）。测试里用"直接解方程求根"的独立算法逐个端点对照。
+- **网页用全部记录**：`report.build()` 在 30 天窗口过滤**之前**先对全部记录 `tally`，所以爆率不受窗口限制。
+- `rows()` 把一种小计摊成逐行的 `{rarity, color, n, p, lo, hi, every}`。`every` 是"平均多少箱出一个"的显示文本：
+  10 箱以上取整，10 箱以内留一位小数（不然 50% 和 70% 都是"约 1 箱"）。
+
+**去敏导出**（`export_from_tally()`，写出 `tappo_export.json`，schema 1）是按白名单**构造**的：
+从一份小计里只挑整数，放进固定的 11 个键。没有"先复制再删敏感字段"这一步，所以不存在漏删。
+时间只留导出日期（到天）和月份。唯一的非计数字段是 `contributor`——`ensure_contributor()` 用
+`secrets.token_hex(8)` 生成，记在物品表里。它是个假名：不含账号信息，只用来认出"同一个人的再次导出"。
+`tests/test_odds.py` 里有一条反向的检查：遍历导出的每一个值，出现约定之外的字符串、小数、列表、空值、
+布尔值，或者任何物品的键和名字，测试就失败。
+
+**合并**（`tools/merge_stats.py`）把别人交来的文件当**不可信输入**：
+
+1. `check_export()`：顶层键必须恰好是那 11 个；各块只认约定的键和非负整数（`type(x) is int`，布尔值不行）；
+   每一块的箱数合计必须等于 `recorded`；新增 + 重复不能超过 `recorded`；导出日期不早于功能上线的那天
+   （`FIRST_DAY`）、不在未来；箱数不超过 `MAX_COUNT`；月份不早于 `FIRST_MONTH`、不晚于导出当月（`unknown` 除外）。
+   不合格时返回原因，原因里只说哪一块不对，不回显文件里的内容（免得拿终端转义序列捣乱）。
+2. `pick_latest()`：同一个 `contributor` 只留 `(generated, recorded)` 最大的那份。
+3. `sum_exports()`：逐项相加，结果的结构和 `tally()` 一样，另加 `contributors`。
+
+工具把每一份文件的处理结果逐行打印出来，是为了让汇总可以被核对：数字本身验证不了真假，谁都能手写一份 JSON。
+
 ### 攒字元
 
 有效余额低于 `FARM_TOP_UP_TO` 时开始，攒到该值停。节奏是每 0.7~1.4 秒攒 2~6 次（平均约 3.8 次/秒），
@@ -156,13 +193,15 @@
 
 | 文件 | 写操作 |
 |---|---|
-| `tappo.py` | `install`：写 `HKCU\…\AppCompatFlags\Layers` 下 `WuwaTappo.exe` 的值；`uninstall`：删它。`config set/unset`：写本目录的 `config.json` |
+| `tappo.py` | `install`：写 `HKCU\…\AppCompatFlags\Layers` 下 `WuwaTappo.exe` 的值；`uninstall`：删它。`config set/unset`：写本目录的 `config.json`。`export`：写本目录的 `tappo_export.json`（先写 `.tmp` 再替换），第一次导出时把贡献者编号记进 `tappo_items.json` |
 | `scripts/daemon.ps1` | `register`：注册/改写计划任务；`remove`：删除计划任务；各动作都会结束本目录启动的守护进程 |
 | `scripts/start_tappo.ps1` | 启动 WuwaTappo 进程（并在自己的进程环境里设一个环境变量） |
 | `scripts/apply_update.ps1` 及 `_elevated` | 结束守护、WuwaTappo、更新安装器进程；运行已下载的官方安装包；写本目录的 `tappo_update.log` |
 | `tappo_autochest.py` | 只写本目录的日志和状态文件；会启动/结束 WuwaTappo 和卡死的旧安装器。开箱后调用下面两个模块记录奖励、刷新战报 |
 | `rewards.py` | 追加本目录的 `tappo_history.jsonl`，改写本目录的 `tappo_items.json`（先写 `.tmp` 再替换）；点击宝箱前打开调试连接的 Network 域、取回页面自己那条开箱请求的响应、开箱结束后关掉；让页面 `fetch` 它自己资源服务器上的公开词典 |
 | `report.py` | 只写本目录的 `tappo_report.html`（先写 `.tmp` 再替换） |
+| `odds.py` | 自己不写任何东西（`ensure_contributor` 是调用 `rewards.save_registry` 写物品表）。不联网 |
+| `tools/merge_stats.py` | 只写命令行里用 `--out` / `--md` 指定的两个文件（不给就不写）。不联网 |
 | `scripts/common.ps1`、`tools/scan_bundle.py`、`tests/*` | 无（`tests/test_scripts.py` 只写临时任务名、临时注册表键和临时目录，结束时清理） |
 
 想自己核对一遍，在仓库里搜这些词就够了：`winreg`、`SetValueEx`、`DeleteValue`、`Register-ScheduledTask`、
@@ -187,6 +226,8 @@
    `python tappo.py restart`，不要直接起 `pythonw`。
 9. **开箱记录和战报是"顺手"的功能**。它们出的任何错都只能记一行日志：不能让开箱失败，也不能让开箱变慢
    （读词典失败一小时内不再试，Network 域只在开箱的那几秒开着）。测试里它们只往临时目录写。
+10. **去敏导出的内容只能按白名单构造**。要加一个字段，先想清楚它会不会把一份数据和某个人对上，
+    再同时改 `odds.EXPORT_KEYS`、`check_export()` 和 `tests/test_odds.py` 里的 E2 / V2 两组检查。
 
 ## 测试
 
@@ -197,9 +238,10 @@ python tests/run_all.py
 | 文件 | 测什么 | 怎么做到不碰真实环境 |
 |---|---|---|
 | `test_cdp.py` | 帧编解码向量、握手请求格式、超时后连接不作废、半帧不错位、分片重组、回应 ping、Closing 握手、事件缓冲、从多个页面里选宠物页 | 用假 socket 按脚本吐字节，不走网络。对照测试在回环地址上临时起一个服务端 |
-| `test_report.py` | 奖励字段的整理、物品中文名的拼法、词典读取失败后的重试节流、本地记录文件（坏文件、写不了）、开箱接口响应的收集、战报的汇总/转义/折叠/日志计数 | 假连接按脚本给事件和响应正文；记录、物品表、网页、日志样本全在临时目录，并核对项目目录一个文件都没变 |
+| `test_report.py` | 奖励字段的整理、物品中文名的拼法、词典读取失败后的重试节流、本地记录文件（坏文件、写不了）、开箱接口响应的收集、战报的汇总/转义/折叠/日志计数、爆率统计那一节 | 假连接按脚本给事件和响应正文；记录、物品表、网页、日志样本全在临时目录，并核对项目目录一个文件都没变 |
+| `test_odds.py` | 置信区间（和独立算法逐个端点对照）、已知分布的抽样核对、小计的每一块、导出里到底有什么、逐类拒收、去重、命令行工具 | 纯计算 + 临时目录；贡献者编号、合并输出都写临时目录；命令行工具另起进程跑在临时目录上 |
 | `test_failure_policy.py` | 守护对各类失败的处理、开箱记录（T22~T28：没收集到、只有一边、连接抖动、奖励模块坏了、文件写不了）、配置校验、单实例锁（含跨进程、持锁进程被杀）、拉起失败的日志、跟随退出的判断顺序 | `FakeCDP` 按表达式分派；日志、状态文件、记录文件指向临时目录；锁用测试专用的名字 |
-| `test_scripts.py` | 真的走一遍：计划任务注册/启动/停止/重启/删除、兼容性标志写/删、`config` 命令、`report` 命令、`.bat` 分发器 | **临时任务名**、**临时注册表键**、**临时目录**。目录里的"守护"是真实源码，只是入口换成睡眠。结束时清理，并核对真实的任务和标志前后完全一致 |
+| `test_scripts.py` | 真的走一遍：计划任务注册/启动/停止/重启/删除、兼容性标志写/删、`config` 命令、`report` 命令、`export` 命令、`.bat` 分发器 | **临时任务名**、**临时注册表键**、**临时目录**。目录里的"守护"是真实源码，只是入口换成睡眠。结束时清理，并核对真实的任务和标志前后完全一致 |
 
 `test_scripts.py` 需要装了 WuwaTappo 才会跑安装/卸载那几项；没装会跳过它们。它不会在测试里拉起 Tappo。
 
@@ -242,3 +284,14 @@ python tests/run_all.py
 - **页面组件闭包里的状态从外面读不到**（生产构建没有 `setupState`，`app._instance` 是空的）：背包、图鉴、词典都拿不到。
   能用的只有 DOM 和网络响应；公开词典让页面自己 `fetch`。
 - **处理调试事件时嵌套发命令会死等**：嵌套的调用把外层在等的回应吃掉了。先把事件取空，再逐条处理。
+- **新的数据处理链要从头到尾走一遍**。`by_month` 是三层（月份 → 类型 → 颜色），别的小计是两层，
+  校验函数拿两层的方法去算它的总数，一跑就 `TypeError`——而只跑到"导出"为止的冒烟测试发现不了。
+  导出 → 校验 → 合并，每一环都要真的走过。
+- **自己导出的文件必须能通过自己的校验**。时刻离谱的记录归到月份 `unknown`，校验就得认这个月份；
+  否则记录文件被改坏过的用户，导出会被合并工具拒收，还不知道为什么。
+- **终端表格里别放东亚宽度为"A（待定）"的字符**（`–`、`—`、`·`）：中文终端里占两格、英文终端里占一格，
+  对齐随环境变。只用汉字和 ASCII，宽度只取决于字符本身。
+- **解析不可信的 JSON 要多防一手**：嵌套太深时 `json.loads` 抛的是 `RecursionError`（不是 `ValueError`）；
+  大到 10^400 的整数是合法 JSON，带进浮点运算会 `OverflowError`。所以校验时先卡合理范围，再计算。
+- **Git Bash 的 `/tmp` 和原生 Python 看到的不是同一个目录**：`> /tmp/x.json` 之后 Python 打不开它。
+  要在 shell 和 Python 之间传文件，用 `$TEMP`，或者干脆用 `subprocess` 取输出。

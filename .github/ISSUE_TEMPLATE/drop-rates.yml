@@ -1,0 +1,38 @@
+---
+name: 提交爆率数据
+about: 把你导出的去敏统计贴进来，用来合算大家的总概率
+title: "爆率数据："
+body:
+  - type: markdown
+    attributes:
+      value: |
+        先在工具目录里运行 `python tappo.py export`：它会生成 `tappo_export.json`，并在屏幕上打出表格。
+
+        这个文件里只有汇总后的整数、导出日期（只到天）和一个随机的贡献者编号——
+        **没有账号、昵称、设备信息、时间戳，也没有任何一件物品的名字**。
+        发之前请自己用文本编辑器打开看一遍（它很短）。
+
+        同一个人可以多次提交：合并时只算每个贡献者最新的那一份，不会重复累计。
+  - type: textarea
+    id: export
+    attributes:
+      label: tappo_export.json 的全文
+      description: 用文本编辑器打开它，全部复制，贴在这里（只有一个 JSON 对象）
+      render: json
+    validations:
+      required: true
+  - type: checkboxes
+    id: checked
+    attributes:
+      label: 发之前确认
+      options:
+        - label: 我打开过这个文件：里面只有汇总数字、导出日期和一个随机编号，没有我的账号、昵称或任何物品名。
+          required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: 补充说明（可选）
+      description: 比如记录了多长时间、认出内容的大约有多少箱、Tappo 的版本
+    validations:
+      required: false
+---
