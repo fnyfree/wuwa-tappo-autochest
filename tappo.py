@@ -9,6 +9,8 @@
     python tappo.py stats [天数]         每天开了多少箱、周期踩得准不准
     python tappo.py report               生成开箱战报网页（每天开了什么）并用浏览器打开
     python tappo.py export [--stdout]    去敏导出爆率统计（只有汇总数字，可以公开）
+    python tappo.py submit [--dry-run]   把去敏导出提交到社区服务器（整个工具里只有这个和 community 联网）
+    python tappo.py community            看大家合在一起的总概率（只下载）
     python tappo.py config [set|unset]  查看 / 修改 config.json
     python tappo.py update              Tappo 官方更新卡住时一键完成（需要点一次 UAC）
     python tappo.py run [--once]        前台运行守护，看实时输出（调试用）
@@ -34,7 +36,7 @@ if os.name != "nt":
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 TASK_NAME = "WuwaTappoAutoChest"
 # RUNASINVOKER 兼容性标志：WuwaTappo.exe 的清单要求管理员权限，提权启动会丢掉调试端口、守护也管不了它。
 # 这个标志让它按普通权限启动。这是本工具对系统的两处改动之一（另一处是开机自启任务）
@@ -529,17 +531,23 @@ def cmd_report(args):
     return 0
 
 
-def cmd_export(args):
-    """去敏导出：把爆率统计的汇总数字写成一个可以公开的文件"""
+def _build_export():
+    """按现在的开箱记录生成去敏导出 → (导出内容, 小计)。第一次导出时生成贡献者编号并记进物品表"""
     import odds
     import rewards
     try:
-        contributor = odds.ensure_contributor()          # 第一次导出：生成编号并记进物品表
+        contributor = odds.ensure_contributor()
     except OSError as e:
         fail(f"物品表写不进去，没法保存贡献者编号：{e}")
-    history, registry = rewards.load_history(), rewards.load_registry()
-    t = odds.tally(history, registry)
-    text = json.dumps(odds.export_from_tally(t, contributor, __version__), ensure_ascii=False, indent=1)
+    t = odds.tally(rewards.load_history(), rewards.load_registry())
+    return odds.export_from_tally(t, contributor, __version__), t
+
+
+def cmd_export(args):
+    """去敏导出：把爆率统计的汇总数字写成一个可以公开的文件"""
+    import odds
+    export, t = _build_export()
+    text = json.dumps(export, ensure_ascii=False, indent=1)
     if args.stdout:
         info(text)
         return 0
@@ -557,6 +565,70 @@ def cmd_export(args):
     for line in odds.text_lines(t) + odds.month_lines(t):
         info(line)
     info("\n文件里只有这些汇总数字和一个随机的贡献者编号：没有账号、时间戳、物品名、路径。")
+    return 0
+
+
+NO_SERVER = ("还没有配置社区服务器的地址。这个功能要有一台接收数据的服务器：代码在 server/tappo-odds，"
+             "部署步骤见它的 README。部署好之后把地址填进本目录的 community.json"
+             "（写一行 {\"url\": \"https://…/tappo-odds\"}），或者用 --to 地址 指定。")
+
+
+def _community_url(args):
+    """submit / community 共用：确定服务器地址；没有或不对就说明怎么处理并退出"""
+    import community
+    url, why = community.resolve_url(args.to)
+    if url is None:
+        fail(f"社区服务器的地址不对：{why}" if why else NO_SERVER)
+    return url
+
+
+def cmd_submit(args):
+    """把去敏导出发到社区服务器：先把要发的东西原样摆出来，问一句才发"""
+    import community
+    import odds
+    url = _community_url(args)
+    export, _ = _build_export()
+    info(f"要把这份去敏数据提交到社区服务器：\n\n  地址  {url}\n")
+    info(json.dumps(export, ensure_ascii=False, indent=1))
+    info("\n以上就是要发送的全部内容：只有汇总后的整数和一个随机的贡献者编号——没有账号、昵称、物品名、"
+         "时间戳、路径。但服务器看得到你当前的 IP 地址和提交时间（任何联网都有这一条）。")
+    info("同一个贡献者编号只算最新的一份：再提交会覆盖你上一次的。")
+    if not export["recorded"]:
+        warn("还没有认出内容的开箱：这份全是 0，提交了也不会改变总概率。")
+    if args.dry_run:
+        info("\n--dry-run：只显示，没有发送任何东西。")
+        return 0
+    if not args.yes:
+        try:
+            answer = input("\n继续？[Y/n] ").strip().lower()
+        except EOFError:
+            answer = "n"
+        if answer not in ("", "y", "yes"):
+            info("已取消，没有发送任何东西。")
+            return 0
+    try:
+        merged, stored = community.submit(export, url, agent=f"wuwa-tappo-autochest/{__version__}")
+    except community.CommunityError as e:
+        fail(str(e))
+    ok("已提交。" if stored else "服务器上已经有你更新的一份，这一份没有覆盖它。")
+    info(f"现在一共有 {merged['contributors']} 位贡献者、{merged['total']:,} 箱认出内容的开箱：\n")
+    for line in community.text_lines(merged):
+        info(line)
+    return 0
+
+
+def cmd_community(args):
+    """只下载大家合在一起的总概率并打印（不发自己的数据）"""
+    import community
+    url = _community_url(args)
+    try:
+        merged = community.fetch_totals(url, agent=f"wuwa-tappo-autochest/{__version__}")
+    except community.CommunityError as e:
+        fail(str(e))
+    info(f"大家的总概率：{merged['contributors']} 位贡献者，{merged['total']:,} 箱认出内容的开箱。\n")
+    for line in community.text_lines(merged):
+        info(line)
+    info("\n把自己的数据也算进去：python tappo.py submit（或双击「提交爆率数据.bat」）。")
     return 0
 
 
@@ -593,6 +665,7 @@ EXAMPLES = """\
   python tappo.py status                  不确定是否正常时先看这个
   python tappo.py config set farm_enable false   只自动开箱、不自动攒字元
   python tappo.py log -n 50               看最近 50 行日志
+  python tappo.py submit --dry-run        看看「提交爆率数据」会发出什么（不发）
 """
 
 
@@ -625,6 +698,14 @@ def main(argv=None):
     p = sub.add_parser("export", help="去敏导出爆率统计（只有汇总数字，可以公开）")
     p.add_argument("--stdout", action="store_true", help="只打印 JSON，不写文件")
     p.set_defaults(func=cmd_export)
+    p = sub.add_parser("submit", help="把去敏导出提交到社区服务器（会联网；先显示要发什么，问一句才发）")
+    p.add_argument("--dry-run", action="store_true", help="只显示要发送的内容，不发")
+    p.add_argument("-y", "--yes", action="store_true", help="不再询问，直接提交")
+    p.add_argument("--to", metavar="地址", help="提交到哪个地址（默认是社区服务器，见 README）")
+    p.set_defaults(func=cmd_submit)
+    p = sub.add_parser("community", help="看大家合在一起的总概率（会联网，只下载）")
+    p.add_argument("--to", metavar="地址", help="从哪个地址取（默认是社区服务器）")
+    p.set_defaults(func=cmd_community)
     p = sub.add_parser("config", help="查看 / 修改 config.json")
     p.add_argument("action", nargs="?", choices=["set", "unset"], help="set 需要再跟「键 值」，unset 跟「键」")
     p.add_argument("key", nargs="?", help="配置项名称，见 python tappo.py config")

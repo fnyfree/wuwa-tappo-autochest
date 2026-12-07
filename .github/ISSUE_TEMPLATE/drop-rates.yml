@@ -13,6 +13,9 @@ body:
         发之前请自己用文本编辑器打开看一遍（它很短）。
 
         同一个人可以多次提交：合并时只算每个贡献者最新的那一份，不会重复累计。
+
+        社区服务器部署好之后，也可以直接双击 `提交爆率数据.bat`（`python tappo.py submit`）自动提交，不用开 Issue；
+        这条 Issue 的路子照常可用，两种方式交的是同一个文件。
   - type: textarea
     id: export
     attributes:

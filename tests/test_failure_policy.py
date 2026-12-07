@@ -26,6 +26,7 @@ import report
 import rewards
 rewards.HISTORY_FILE = _tmp / "history.jsonl"     # 开箱记录、物品表、战报网页同样只写临时目录
 rewards.ITEMS_FILE = _tmp / "items.json"
+rewards.BAG_FILE = _tmp / "bag.json"
 report.REPORT_FILE = _tmp / "report.html"
 
 
@@ -490,6 +491,159 @@ finally:
     report.REPORT_FILE = saved_report
 check("T28c 战报网页刷新失败：只记一行日志，开箱和记录都不受影响",
       opened and reason == "ok" and "刷新战报网页失败" in t.LOG_FILE.read_text(encoding="utf-8"))
+
+# ---- T29 开箱后页面会自己刷新一次背包：守护顺手把那条响应存成背包快照（战报的「收集与合成」用）。
+#      快照要排在刷新战报之前存；存不上、收不到，都绝不影响开箱 ----
+BAG_BODY = json.dumps({"code": 0, "message": "Success", "request_id": "r-2", "data": [
+    {"asset_name": "role_1502_1001.png", "asset_type": "character_skin", "quantity": 2, "rarity": "common",
+     "asset_id": 602, "is_collect": 0, "role_id": "1502"},
+    {"asset_name": "accessory_1000.png", "asset_type": "accessory", "quantity": 1, "rarity": "Rare"}]})
+BAG_ITEMS = {"character_skin:role_1502_1001": {"type": "character_skin", "rarity": "common", "quantity": 2},
+             "accessory:accessory_1000": {"type": "accessory", "rarity": "rare", "quantity": 1}}
+
+
+class FakeCDPBag(FakeCDPReward):
+    """点击后页面先发出开箱请求（下一轮 poll 就到）；背包请求要到点击后的第 bag_on_poll 轮 poll 才出现。
+    polls：点击之后 take_events 被叫了几轮（不算 Network 域关闭前清事件的那一次）"""
+
+    def __init__(self, bag_on_poll, bag_readable=True):
+        super().__init__(POPUP, BODY)
+        self.bag_on_poll, self.bag_readable = bag_on_poll, bag_readable
+        self.since_click, self.bag_fetches = None, 0
+
+    @property
+    def polls(self):
+        return self.since_click - 1 if self.since_click else 0
+
+    def eval(self, expr, await_promise=False):
+        res = super().eval(expr, await_promise)
+        if res == "clicked":
+            self.since_click = 0
+        return res
+
+    def take_events(self):
+        out, self.pending = self.pending, []
+        if self.since_click is not None:
+            self.since_click += 1
+            if self.since_click == self.bag_on_poll:
+                out += [{"method": "Network.requestWillBeSent", "params": {"requestId": "b1", "request": {
+                    "url": "https://api.example/api/frontend/bags/list", "method": "POST"}}},
+                    {"method": "Network.loadingFinished", "params": {"requestId": "b1"}}]
+        return out
+
+    def call(self, method, **params):
+        rid = params.get("requestId")
+        self.calls.append((method, rid))
+        if method == "Network.getResponseBody":
+            if rid == "b1":
+                self.bag_fetches += 1
+                if not self.bag_readable:
+                    raise RuntimeError("No resource with given identifier found")   # 被浏览器丢弃了
+                return {"body": BAG_BODY, "base64Encoded": False}
+            return {"body": self.body, "base64Encoded": False}
+        return {}
+
+
+def run_bag(bag_on_poll, **kw):
+    cdp = FakeCDPBag(bag_on_poll, **kw)
+    cdp.buttons = [btn("left")]
+    ok_open(cdp)
+    return cdp, t.open_one(cdp, "left")
+
+
+report.REPORT_FILE.write_text("old", encoding="utf-8")           # 用户生成过战报
+if rewards.BAG_FILE.exists():
+    rewards.BAG_FILE.unlink()
+cdp, (opened, detail, reason) = run_bag(3)                        # 背包响应在"确认开箱"之前就到了
+snap = rewards.load_bag()
+check("T29 页面开箱后自己刷新背包：守护把那条响应存成背包快照（只留类型 / 稀有度 / 件数），开箱照常，Network 域照样关掉",
+      opened and reason == "ok" and snap and snap["items"] == BAG_ITEMS
+      and abs(snap["ts"] - t.open_one.last_open["left"]) < 5 and cdp.bag_fetches == 1
+      and cdp.calls[0] == ("Network.enable", None) and cdp.calls[-1] == ("Network.disable", None)
+      and rewards.load_history()[-1]["item"] == "character_skin:role_1502_1001")
+check("T29b 先存快照、后刷新战报：战报的「收集与合成」里就是这一次的背包",
+      "已收集 <b>2</b> 种，共 <b>3</b> 件" in report.REPORT_FILE.read_text(encoding="utf-8"))
+cdp, (opened, detail, reason) = run_bag(7)                        # 背包响应比"确认开箱"晚两轮才到
+check("T29c 背包响应来得比确认开箱晚：再多等一小会儿也把它收下来；开箱结果不变",
+      opened and reason == "ok" and rewards.load_bag()["items"] == BAG_ITEMS
+      and cdp.bag_fetches == 1 and cdp.polls == 7 and cdp.calls[-1] == ("Network.disable", None))
+rewards.BAG_FILE.unlink()
+cdp, (opened, detail, reason) = run_bag(99)                       # 背包响应一直不来
+check("T29d 背包响应一直不来：确认开箱（第 5 轮）之后最多再等 2 秒（5 轮）就收工，开箱照常、不写快照、战报照常刷新",
+      opened and reason == "ok" and not rewards.BAG_FILE.exists()
+      and cdp.polls == 5 + int(t.BAG_WAIT_SEC / t.OPEN_POLL_SEC)
+      and cdp.calls[-1] == ("Network.disable", None) and "<h1>" in report.REPORT_FILE.read_text(encoding="utf-8"))
+cdp, (opened, detail, reason) = run_bag(3, bag_readable=False)    # 背包那条响应取不回来
+check("T29e 背包响应取不回来：当作没拿到，不写快照，开箱和记录照常",
+      opened and reason == "ok" and not rewards.BAG_FILE.exists()
+      and rewards.load_history()[-1]["item"] == "character_skin:role_1502_1001")
+saved_bag = rewards.BAG_FILE
+rewards.BAG_FILE = _tmp / "nope" / "bag.json"                     # 快照写不了
+try:
+    cdp, (opened, detail, reason) = run_bag(3)
+finally:
+    rewards.BAG_FILE = saved_bag
+check("T29f 快照写不了：只记一行日志，开箱、记录、战报刷新都不受影响",
+      opened and reason == "ok" and "背包快照没存上" in t.LOG_FILE.read_text(encoding="utf-8")
+      and "收集与合成" in report.REPORT_FILE.read_text(encoding="utf-8"))
+report.REPORT_FILE.unlink()
+
+
+class FakeCDPCounting(FakeCDP):
+    """没有弹窗、没有接口响应，只数点击之后 poll 了几轮（不算关闭 Network 域时清事件的那一次）"""
+
+    def __init__(self):
+        super().__init__()
+        self.since_click = None
+
+    @property
+    def polls(self):
+        return self.since_click - 1 if self.since_click else 0
+
+    def eval(self, expr, await_promise=False):
+        res = super().eval(expr, await_promise)
+        if res == "clicked":
+            self.since_click = 0
+        return res
+
+    def call(self, method, **params):
+        return {}
+
+    def take_events(self):
+        if self.since_click is not None:
+            self.since_click += 1
+        return []
+
+
+class Clock:
+    """假时钟：sleep 真的把时间往前拨，这样"记下的开箱时刻"和"等了多久"才有意义可查"""
+
+    def __init__(self):
+        self.now = 1_800_000_000.0
+
+    def time(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+clock = Clock()
+saved_time, t.time = t.time, clock
+try:
+    cdp = FakeCDPCounting()
+    cdp.buttons = [btn("left")]
+    ok_open(cdp)
+    t0 = clock.now
+    t.open_one(cdp, "left")
+    waited = clock.now - t0
+finally:
+    t.time = saved_time
+check("T29g 弹窗和接口响应都没抓到：第一次确认开箱（第 5 轮）之后再等最多 3 秒（7 轮）就走，不会把 12 秒等满；"
+      "记下的开箱时刻就是第一次确认的那一刻（下一箱的排程靠它）",
+      cdp.polls == t.STATE_EVERY_TICKS + int(t.POPUP_GRACE_SEC / t.OPEN_POLL_SEC) + int(t.BAG_WAIT_SEC / t.OPEN_POLL_SEC)
+      and abs(t.open_one.last_open["left"] - (t0 + t.STATE_EVERY_TICKS * t.OPEN_POLL_SEC)) < 1e-4      # 时间戳大了，浮点误差也大
+      and abs(waited - cdp.polls * t.OPEN_POLL_SEC) < 1e-4)
 
 failed = [n for n, c in results if not c]
 print(f"\n{len(results) - len(failed)}/{len(results)} 通过" + (f"，失败: {failed}" if failed else ""))

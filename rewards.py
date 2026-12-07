@@ -18,6 +18,7 @@ Tappo 更新后这些名字/结构可能会变。任何一步拿不到，都只�
 写出的文件都在本目录：
   tappo_history.jsonl   每次开箱一行：{"ts": 时刻, "side": "left|right", "item": 物品键或 null, "new": true/false/null}
   tappo_items.json      见过的物品：名称、类型、稀有度、图片地址（物品键 → 信息），以及图片路径 → 物品键的对照
+  tappo_bag.json        最近一次的背包快照：每件收集物的类型、稀有度、持有件数。只在本机的战报里用，不进导出
 """
 import base64
 import json
@@ -30,8 +31,10 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 HISTORY_FILE = HERE / "tappo_history.jsonl"
 ITEMS_FILE = HERE / "tappo_items.json"
+BAG_FILE = HERE / "tappo_bag.json"
 
 OPEN_API_MARK = "/chests/open"       # 开箱接口地址里的一段
+BAG_API_MARK = "/bags/list"          # 背包列表接口地址里的一段（页面每次开箱后会自己刷新一次背包）
 RARITIES = ("common", "uncommon", "rare", "epic")
 # 接口/弹窗里的类型写法 → 三种基本类型
 TYPE_ALIASES = {
@@ -97,6 +100,11 @@ def _norm_type(value):
 def _norm_rarity(value):
     r = (value or "").strip().lower()
     return r or None
+
+
+def _text(value):
+    """字段不是字符串就当空的：规范化函数只收字符串，别让一个数字把整份响应带崩"""
+    return value if isinstance(value, str) else ""
 
 
 def _norm_name(value):
@@ -168,14 +176,18 @@ def read_popup(cdp):
 
 
 class OpenCapture:
-    """围绕一次点击收集开箱接口的响应。用法：start() → （点击）→ 每读一次页面 poll() 一次
+    """围绕一次点击收集页面自己发出的两条请求的响应。用法：start() → （点击）→ 每读一次页面 poll() 一次
     → stop()。Network 域只在开箱的这一小段里开着：宠物页面很忙（Tauri 的 IPC 每秒好几次），
-    常开着事件太多。任何一步出错都只是收集不到，不往外抛"""
+    常开着事件太多。任何一步出错都只是收集不到，不往外抛。
+
+    data  开箱接口的响应（这一箱开了什么）
+    bag   页面开箱后自己刷新背包的那条响应（整个背包里每件收集物的持有件数）"""
 
     def __init__(self, cdp):
         self.cdp = cdp
-        self.ids = {}           # requestId → "sent" / "done" / "failed" / "read"
+        self.ids = {}           # requestId → [状态, 种类]；状态 sent / done / failed / read，种类 open / bag
         self.data = None        # 第一条成功响应里的奖励字段
+        self.bag = None         # 最近一次拿到的背包列表
         self.enabled = False
 
     def _call(self, method, **params):
@@ -199,7 +211,8 @@ class OpenCapture:
             pass
 
     def poll(self):
-        """把调试连接里攒下的事件取出来看一眼：开箱接口的响应落地了就取回正文。返回奖励字段或 None"""
+        """把调试连接里攒下的事件取出来看一眼：开箱接口、背包列表的响应落地了就取回正文
+        （开箱的存进 self.data，背包的存进 self.bag）。返回奖励字段或 None"""
         if not self.enabled:
             return None
         try:
@@ -210,24 +223,31 @@ class OpenCapture:
             if not isinstance(ev, dict):
                 continue
             method, p = ev.get("method"), ev.get("params") or {}
+            rid = p.get("requestId")
             if method == "Network.requestWillBeSent":
                 url = (p.get("request") or {}).get("url") or ""
-                if OPEN_API_MARK in url and p.get("requestId") not in self.ids:
-                    self.ids[p["requestId"]] = "sent"
+                kind = "open" if OPEN_API_MARK in url else "bag" if BAG_API_MARK in url else None
+                if kind and rid not in self.ids:
+                    self.ids[rid] = ["sent", kind]
             elif method in ("Network.loadingFinished", "Network.loadingFailed"):
-                if self.ids.get(p.get("requestId")) == "sent":
-                    self.ids[p["requestId"]] = "done" if method == "Network.loadingFinished" else "failed"
+                if self.ids.get(rid, [""])[0] == "sent":
+                    self.ids[rid][0] = "done" if method == "Network.loadingFinished" else "failed"
         for rid, state in list(self.ids.items()):
-            if state != "done":
+            if state[0] != "done":
                 continue
-            self.ids[rid] = "read"
+            state[0] = "read"
             body = self._call("Network.getResponseBody", requestId=rid) or {}
             text = body.get("body") or ""
             if body.get("base64Encoded"):
                 text = base64.b64decode(text).decode("utf-8", errors="replace")
-            data = parse_open_response(text)
-            if data and self.data is None:
-                self.data = data
+            if state[1] == "open":
+                data = parse_open_response(text)
+                if data and self.data is None:
+                    self.data = data
+            else:
+                items = parse_bag_response(text)
+                if items is not None:
+                    self.bag = items          # 页面一次开箱后会请求两次背包：留最后拿到的那个
         return self.data
 
     def stop(self):
@@ -257,6 +277,30 @@ def parse_open_response(text):
         if isinstance(v, (str, int, float)) and not isinstance(v, bool):
             out[dst] = v
     return out if normalize_api(out) else None
+
+
+def parse_bag_response(text):
+    """背包列表接口的响应正文 → [{key, type, rarity, quantity}]（只留这四项，只留持有数大于 0 的）；
+    不是这个接口的响应返回 None"""
+    try:
+        obj = json.loads(text)
+    except (TypeError, ValueError):
+        return None
+    data = obj.get("data") if isinstance(obj, dict) else None
+    if not isinstance(data, list):
+        return None
+    out = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        # 字段不是字符串（接口变了，或者根本不是这个接口）就当这一项不认识：规范化只会收字符串
+        typ, name = _norm_type(_text(item.get("asset_type"))), _norm_name(_text(item.get("asset_name")))
+        quantity = item.get("quantity")
+        if not typ or not name or type(quantity) is not int or quantity <= 0:
+            continue
+        rarity = _norm_rarity(_text(item.get("rarity")))   # 接口里的写法不统一（common / Uncommon / Rare），统一成小写
+        out.append({"key": f"{typ}:{name}", "type": typ, "rarity": rarity, "quantity": quantity})
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -389,6 +433,42 @@ def save_registry(registry, path=None):
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(registry, ensure_ascii=False, indent=1), encoding="utf-8")
     os.replace(tmp, path)
+
+
+def save_bag(items, ts, path=None):
+    """写一份背包快照：{"v": 1, "ts": 时刻, "items": {物品键: {type, rarity, quantity}}}。
+    先写临时文件再替换。它记的是这台电脑上整个背包，只给本机的战报用，永远不进导出"""
+    path = Path(path) if path else BAG_FILE
+    data = {"v": 1, "ts": round(float(ts), 3),
+            "items": {it["key"]: {"type": it["type"], "rarity": it["rarity"], "quantity": it["quantity"]}
+                      for it in items}}
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def load_bag(path=None):
+    """读背包快照 → {"ts": 时刻, "items": {物品键: {type, rarity, quantity}}}。
+    文件不存在、是坏文件、被改得不像话：都返回 None（战报只是少了这一栏）"""
+    try:
+        path = Path(path) if path else BAG_FILE
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        items = data.get("items") if isinstance(data, dict) else None
+        ts = data.get("ts") if isinstance(data, dict) else None
+        if not isinstance(items, dict) or isinstance(ts, bool) or not isinstance(ts, (int, float)):
+            return None
+        clean = {}
+        for key, item in items.items():
+            if not isinstance(item, dict):
+                continue
+            typ, quantity = _norm_type(_text(item.get("type"))), item.get("quantity")
+            rarity = _norm_rarity(_text(item.get("rarity")))
+            if not typ or type(quantity) is not int or quantity <= 0:
+                continue
+            clean[key] = {"type": typ, "rarity": rarity if rarity in RARITIES else None, "quantity": quantity}
+        return {"ts": ts, "items": clean}
+    except (OSError, ValueError, TypeError, AttributeError, RecursionError):
+        return None
 
 
 def append_record(record, path=None):

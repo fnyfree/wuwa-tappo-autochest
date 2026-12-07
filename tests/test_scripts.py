@@ -64,7 +64,7 @@ BOX = Path(tempfile.mkdtemp(prefix="tappo_sandbox_"))
 (BOX / "scripts").mkdir()
 for f in (ROOT / "scripts").glob("*.ps1"):
     shutil.copy(f, BOX / "scripts" / f.name)
-for name in ("cdp.py", "tappo.py", "tappo.bat", "rewards.py", "report.py", "odds.py"):
+for name in ("cdp.py", "tappo.py", "tappo.bat", "rewards.py", "report.py", "odds.py", "community.py"):
     shutil.copy(ROOT / name, BOX / name)
 src = (ROOT / "tappo_autochest.py").read_text(encoding="utf-8")
 entry = 'if __name__ == "__main__":\n    main()'
@@ -112,6 +112,18 @@ def wait_daemon():
             return own
         time.sleep(0.5)
     return []
+
+
+def wait_new_daemon(old):
+    """等一个不是 old 的沙箱守护出现（最多 20 秒）。按启动时刻认，不按 PID：Windows 会复用 PID，
+    新进程的 PID 可能和刚退出的旧进程一模一样"""
+    deadline = time.time() + 20
+    while time.time() < deadline:
+        own = own_daemons()
+        if own and all(p["started"] != old["started"] for p in own):
+            return own
+        time.sleep(0.5)
+    return own_daemons()
 
 
 def wait_gone(pids):
@@ -219,10 +231,10 @@ try:
         cli_run("start")
         own = wait_daemon()
         check("S6b start：守护经计划任务拉起", len(own) == 1)
-        old = own[0]["pid"]
+        old = own[0]
         cli_run("restart")
-        own = wait_daemon()
-        check("S6c restart：旧进程没了，换成新进程", len(own) == 1 and own[0]["pid"] != old)
+        own = wait_new_daemon(old)
+        check("S6c restart：旧进程没了，换成新进程", len(own) == 1 and own[0]["started"] != old["started"])
         cli_run("start")
         check("S6d 守护已在运行时 start 是空操作，不会起出第二个", len(own_daemons()) == 1)
 
@@ -287,6 +299,33 @@ try:
           code == 0 and isinstance(written, dict) and written == exported
           and "已导出" in out and "没有账号、时间戳、物品名、路径" in out
           and not (BOX / "tappo_export.json.tmp").exists())
+
+    # ---- S9f 社区总概率：没配地址就明说怎么配；--dry-run 只显示、不联网、不写任何文件 ----
+    code, out = cli_run("submit", "--dry-run")
+    code2, out2 = cli_run("community")
+    check("S9f 还没有配置社区服务器的地址：submit / community 说明怎么配置（提到 server/tappo-odds）、退出码 1，不联网",
+          code == 1 and code2 == 1 and "还没有配置社区服务器的地址" in out and "server/tappo-odds" in out
+          and "还没有配置社区服务器的地址" in out2)
+    code, out = cli_run("submit", "--dry-run", "--to", "https://example.invalid/tappo-odds")
+    try:
+        shown = json.loads(out.split("\n以上就是要发送的全部内容")[0].split("\n\n")[-1])
+    except ValueError:
+        shown = None
+
+    def without_date(obj):
+        return {k: v for k, v in obj.items() if k != "generated"}          # 测试恰好跨过午夜的话，导出日期会差一天
+
+    check("S9g submit --to … --dry-run：列出地址和要发送的 JSON（就是 export 的那份内容）、说明服务器看得到 IP，"
+          "然后声明没有发送；不写导出文件、不建 community.json",
+          code == 0 and "  地址  https://example.invalid/tappo-odds" in out and isinstance(shown, dict)
+          and without_date(shown) == without_date(exported)
+          and "IP 地址和提交时间" in out and "没有发送任何东西" in out
+          and not (BOX / "community.json").exists() and not (BOX / "tappo_bag.json").exists())
+    launchers = {name: (ROOT / name).read_bytes() for name in ("提交爆率数据.bat", "查看社区爆率.bat")}
+    check("S9h 提交爆率数据.bat / 查看社区爆率.bat 是纯 ASCII，分别调用 tappo.bat submit / community，末尾有 pause",
+          all(data.isascii() and b"pause" in data for data in launchers.values())
+          and b'tappo.bat" submit' in launchers["提交爆率数据.bat"]
+          and b'tappo.bat" community' in launchers["查看社区爆率.bat"])
 finally:
     clean = cleanup()
 

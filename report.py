@@ -8,6 +8,7 @@
 数据来源：
   tappo_history.jsonl    每次开箱开了什么（rewards.record_opening 写的）
   tappo_items.json       物品的名称/类型/稀有度/图片
+  tappo_bag.json         最近一次的背包快照（rewards.save_bag 写的）：「收集与合成」那一栏用它
   tappo_autochest.log    守护日志里的「开箱成功」行。记录功能是 1.1.0 才有的，
                          在那之前只有日志里有每天开了几箱
 """
@@ -34,6 +35,8 @@ RARITIES = ("epic", "rare", "uncommon", "common")
 RARITY_RANK = {r: i for i, r in enumerate(RARITIES)}
 MAX_CHIPS = 12                  # 每天的物品一栏先显示多少种，其余折叠
 TIMELINE_ROWS = 60
+UPGRADE_NEED = 10               # 升阶：同类型同稀有度的收集物 10 件 → 高一档随机 1 件（同游戏里「合成」页的规则）
+SAME_NEED = 5                   # 平阶：同类型同稀有度的收集物 5 件 → 同档随机 1 件
 
 
 def esc(value):
@@ -47,8 +50,41 @@ def day_of(ts):
         return None
 
 
+def clock_of(ts):
+    try:
+        return f"{datetime.fromtimestamp(ts):%m-%d %H:%M}"
+    except (OverflowError, OSError, TypeError, ValueError):
+        return "时刻未知"
+
+
 def rarity_of(info):
     return info.get("rarity") if info.get("rarity") in RARITY_RANK else None
+
+
+def _cell():
+    return {"kinds": 0, "copies": 0, "spare": 0}
+
+
+def bag_summary(bag):
+    """背包快照 → 小计。合成规则同游戏里的「合成」页：每件收集物要留 1 件，多出来的（持有件数 − 1）
+    才能当材料；材料必须同类型、同稀有度。
+    by_type[t] / by_rarity[r] / total / unknown 都是 {kinds: 种数, copies: 件数, spare: 多出来的件数}，
+    by_type[t]["rarity"] 是这个类型里各稀有度的种数，groups 是 {(类型, 稀有度): 多出来的件数}"""
+    by_type = {t: dict(_cell(), rarity={}) for t in odds.TYPES}
+    by_rarity = {r: _cell() for r in RARITIES}
+    unknown, total, groups = _cell(), _cell(), {}
+    for it in (bag or {}).get("items", {}).values():
+        typ, rarity, spare = it["type"], it["rarity"], max(0, it["quantity"] - 1)
+        cells = [total, by_rarity.get(rarity) or unknown]
+        if typ in by_type:
+            cells.append(by_type[typ])
+            by_type[typ]["rarity"][rarity] = by_type[typ]["rarity"].get(rarity, 0) + 1
+            if rarity in by_rarity and spare:
+                groups[(typ, rarity)] = groups.get((typ, rarity), 0) + spare    # 只记有多出来的那些
+        for cell in cells:
+            cell["kinds"], cell["copies"], cell["spare"] = (cell["kinds"] + 1, cell["copies"] + it["quantity"],
+                                                            cell["spare"] + spare)
+    return {"total": total, "by_type": by_type, "by_rarity": by_rarity, "unknown": unknown, "groups": groups}
 
 
 # ---------------------------------------------------------------------------
@@ -80,8 +116,8 @@ def log_counts(days, log_file=None):
     return out
 
 
-def build(history, registry, counts, now=None, days=DAYS):
-    """把开箱记录、物品表、日志计数汇成一份可以直接画的数据"""
+def build(history, registry, counts, now=None, days=DAYS, bag=None):
+    """把开箱记录、物品表、日志计数汇成一份可以直接画的数据；bag 是 rewards.load_bag 的结果（可以没有）"""
     today = now or datetime.now()
     start = (today - timedelta(days=days - 1)).date()
     days_list = [start + timedelta(days=i) for i in range(days)]
@@ -159,7 +195,7 @@ def build(history, registry, counts, now=None, days=DAYS):
     return {
         "now": today, "days": days_list, "per_day": per_day, "total": total, "items": ordered,
         "distinct": len(agg), "today": per_day[-1], "timeline": timeline, "alias": alias, "items_map": items,
-        "odds": odds_total,
+        "odds": odds_total, "bag": bag,
         "has_data": bool(history) or any(c["total"] for c in per_day),
     }
 
@@ -353,7 +389,73 @@ def _odds_section(t):
                    + "".join(f'<td class="n">{odds.pct(counts.get(r, 0) / m)}</td>' for r in odds.ORDER) + "</tr>")
     out.append("</tbody></table>")
     out.append('<p class="sub" style="margin-top:14px">表头的 金 / 紫 / 蓝 / 绿 = 史诗 / 稀有 / 精良 / 普通。'
-               '想把自己的数据算进大家的总概率：运行 <code>python tappo.py export</code>，它只导出这里的汇总数字。</p>')
+               '想把自己的数据算进大家的总概率：运行 <code>python tappo.py export</code>，它只导出这里的汇总数字'
+               '（社区服务器部署好之后，<code>python tappo.py submit</code> 可以直接提交，见 README）。</p>')
+    out.append("</div>")
+    return "".join(out)
+
+
+def _collect_row(label, cell, by_rarity):
+    """「收集进度」表的一行：种数、件数、多出来的件数，再按稀有度拆出种数"""
+    known = [by_rarity.get(r, 0) for r in RARITIES]
+    unknown = cell["kinds"] - sum(known)
+    return (f'<tr><td class="n">{esc(label)}</td><td class="n">{cell["kinds"]:,}</td>'
+            f'<td class="n">{cell["copies"]:,}</td><td class="n">{cell["spare"]:,}</td>'
+            + "".join(f'<td class="n">{n or ""}</td>' for n in known)
+            + f'<td class="n">{unknown or ""}</td></tr>')
+
+
+def _craft_text(spare, need):
+    """按现在多出来的件数，合成 N 次；不够一次就说还差几件"""
+    n, rest = divmod(spare, need)
+    if n == 0:
+        return f"还差 {need - rest} 件"
+    return f"{n} 次" + (f"（再攒 {need - rest} 件多 1 次）" if rest else "")
+
+
+def _bag_section(bag):
+    """收集与合成：背包快照里已收集多少、多出来多少，按合成规则还能合成几次。快照只在本机，不进导出"""
+    if not bag or not bag["items"]:
+        return ('<div class="panel empty">还没有背包快照。守护每次开箱后会顺手记下页面自己刷新的背包列表；'
+                '刚升级到 1.3.0 的话重启一次守护（python tappo.py restart），开过一箱之后这里就有内容。</div>')
+    s = bag_summary(bag)
+    t = s["total"]
+    upgrade = sum(n // UPGRADE_NEED for n in s["groups"].values())
+    same = sum(n // SAME_NEED for n in s["groups"].values())
+    out = [f'<div class="panel"><p class="sub">背包快照：{clock_of(bag["ts"])} 取自页面自己刷新的背包列表，'
+           f'守护每次开箱后更新。已收集 <b>{t["kinds"]:,}</b> 种，共 <b>{t["copies"]:,}</b> 件；'
+           f'每件留 1 件，多出来的 <b>{t["spare"]:,}</b> 件可以当合成材料——'
+           f'按现在的背包最多能升阶 <b>{upgrade}</b> 次、平阶 <b>{same}</b> 次。</p>']
+    out.append('<table><thead><tr><th>类型</th><th class="n">已收集（种）</th><th class="n">共有（件）</th>'
+               '<th class="n">多出来（件）</th>' + "".join(f'<th class="n">{odds.COLORS[r]}</th>' for r in RARITIES)
+               + '<th class="n">未识别</th></tr></thead><tbody>')
+    for typ in odds.TYPES:
+        if s["by_type"][typ]["kinds"]:
+            out.append(_collect_row(rewards.TYPE_LABELS[typ], s["by_type"][typ], s["by_type"][typ]["rarity"]))
+    out.append(_collect_row("合计", t, {r: s["by_rarity"][r]["kinds"] for r in RARITIES}))
+    out.append("</tbody></table>")
+
+    out.append(f'<h3>还能合成几次</h3><p class="sub">规则同游戏里的「合成」页：同一类型、同一稀有度的收集物，'
+               f'每 {UPGRADE_NEED} 件随机合成 1 件高一档的（升阶），每 {SAME_NEED} 件随机合成 1 件同档的（平阶）。'
+               f'两者用的是同一批材料，次数不能相加。</p>')
+    out.append('<table><thead><tr><th>类型</th><th>稀有度</th><th class="n">可用材料</th>'
+               f'<th class="n">升阶（每 {UPGRADE_NEED} 件）</th><th class="n">平阶（每 {SAME_NEED} 件）</th>'
+               '</tr></thead><tbody>')
+    ordered = sorted(s["groups"].items(), key=lambda kv: (odds.TYPES.index(kv[0][0]), RARITY_RANK[kv[0][1]]))
+    for (typ, rarity), spare in ordered:
+        if not spare:
+            continue
+        out.append(f'<tr><td class="n">{rewards.TYPE_LABELS[typ]}</td>'
+                   f'<td class="n"><span class="dot" style="background:var(--{rarity})"></span>{odds.label(rarity)}</td>'
+                   f'<td class="n">{spare:,}</td><td class="n">{_craft_text(spare, UPGRADE_NEED)}</td>'
+                   f'<td class="n">{_craft_text(spare, SAME_NEED)}</td></tr>')
+    if not any(s["groups"].values()):
+        out.append('<tr><td colspan="5" class="sub">还没有多出来的收集物，暂时合成不了。</td></tr>')
+    out.append(f'<tr><td class="n">合计</td><td></td><td class="n">{t["spare"]:,}</td>'
+               f'<td class="n">{upgrade} 次</td><td class="n">{same} 次</td></tr>')
+    out.append("</tbody></table>")
+    out.append('<p class="sub" style="margin-top:14px">稀有度最高的一档不能升阶。这里看不到图鉴的全貌，'
+               '所以每一档都按能升阶算了：如果某个类型的「稀有」已经是最高一档，它的升阶次数要扣掉。</p>')
     out.append("</div>")
     return "".join(out)
 
@@ -401,6 +503,9 @@ def render(data):
 
     out.append('<h2>爆率统计</h2>')
     out.append(_odds_section(data["odds"]))
+
+    out.append('<h2>收集与合成</h2>')
+    out.append(_bag_section(data["bag"]))
 
     out.append('<h2>每天开了什么</h2><div class="panel"><table><thead><tr>'
                '<th>日期</th><th>开箱</th><th>左 / 右</th><th>构成</th><th>物品</th></tr></thead><tbody>')
@@ -463,7 +568,8 @@ def render(data):
     if first:
         out.append(f'记录功能自 {datetime.fromtimestamp(first):%Y-%m-%d %H:%M} 起生效，在那之前只有数量、没有内容。')
     out.append('<br>物品图片是官方资源服务器上的地址，断网时不显示。本页是一个离线文件：没有服务器、不加载任何第三方'
-               '脚本。想看最新的：刷新即可（守护每次开箱后会自动更新这个文件），或者双击「查看战报.bat」。</footer>')
+               '脚本。背包快照取自页面自己刷新的背包列表（tappo_bag.json），只在本机的这张网页里用。'
+               '想看最新的：刷新即可（守护每次开箱后会自动更新这个文件），或者双击「查看战报.bat」。</footer>')
     out.append('</main></body></html>')
     return "".join(out)
 
@@ -471,7 +577,7 @@ def render(data):
 # ---------------------------------------------------------------------------
 # 对外
 # ---------------------------------------------------------------------------
-def generate(path=None, now=None, days=DAYS, history=None, registry=None, log_file=None):
+def generate(path=None, now=None, days=DAYS, history=None, registry=None, log_file=None, bag_file=None):
     """生成战报网页，返回 (路径, 汇总数据)。数据文件读不了也不报错，页面照出（只是内容少）"""
     path = Path(path) if path else REPORT_FILE
     today = now or datetime.now()
@@ -481,7 +587,8 @@ def generate(path=None, now=None, days=DAYS, history=None, registry=None, log_fi
         history = rewards.load_history()
     if registry is None:
         registry = rewards.load_registry()
-    data = build(history, registry, log_counts(days_list, log_file), now=today, days=days)
+    data = build(history, registry, log_counts(days_list, log_file), now=today, days=days,
+                 bag=rewards.load_bag(bag_file))
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(render(data), encoding="utf-8")
     os.replace(tmp, path)

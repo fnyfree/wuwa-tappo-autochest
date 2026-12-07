@@ -35,6 +35,7 @@ EXPORT_FILE = rewards.HERE / "tappo_export.json"          # python tappo.py expo
 FIRST_DAY = date(2026, 12, 7)                             # 去敏导出是 1.2.0 才有的：日期更早的一定不是这个工具导出的
 FIRST_MONTH = "2026-12"                                   # 开箱记录是 1.1.0 才有的
 MAX_COUNT = 1_000_000                                     # 一天最多 96 箱，一百万箱要一万多天
+MAX_PER_DAY = 96                                          # 左右各 48 箱（每箱冷却 30 分钟）：一天物理上开不出更多
 
 
 # ---------------------------------------------------------------------------
@@ -253,6 +254,10 @@ def check_export(obj):
             return None, f"{key} 不是非负整数"
         if obj[key] > MAX_COUNT:
             return None, f"{key} 大得离谱（超过了 {MAX_COUNT:,}）"
+    span = (day - FIRST_DAY).days + 1                 # 从有记录的第一天到导出那天，一共多少天
+    if obj["recorded"] + obj["unidentified"] > MAX_PER_DAY * span:
+        # 服务器是匿名的：这一条挡住"一天开出一万箱"那种编出来的数据
+        return None, f"箱数超过了上限（每天最多 {MAX_PER_DAY} 箱，{span} 天最多 {MAX_PER_DAY * span:,} 箱）"
     clean = {k: obj[k] for k in EXPORT_KEYS[:6]}
     clean["rarity"] = _count_block(obj["rarity"], ORDER)
     clean["by_type"] = _nested(obj["by_type"], TYPES, ORDER)
@@ -290,6 +295,43 @@ def check_export(obj):
 def validate_export(obj):
     """检查一份导出文件：合格返回规范化后的副本，否则 None。想知道为什么不合格用 check_export()"""
     return check_export(obj)[0]
+
+
+MERGED_KEYS = ("contributors", "total", "unidentified", "rarity", "type", "side", "new", "duplicate", "month")
+
+
+def check_merged(obj):
+    """检查一份合并后的汇总（结构同 sum_exports()）→ (规范化后的汇总或 None, 原因或 None)。
+    用在服务器回给 python tappo.py submit / community 的数字上：服务器发来的东西同样不可信，
+    结构不对就不显示，免得把乱七八糟的内容打到终端上"""
+    if not isinstance(obj, dict) or set(obj) != set(MERGED_KEYS):
+        return None, "汇总的键和约定不一致（多了或少了）"
+    for key in ("contributors", "total", "unidentified"):
+        if type(obj[key]) is not int or obj[key] < 0:
+            return None, f"{key} 不是非负整数"
+    clean = dict(obj)
+    clean["rarity"] = _count_block(obj["rarity"], ORDER)
+    clean["type"] = _nested(obj["type"], TYPES, ORDER)
+    clean["new"], clean["duplicate"] = _count_block(obj["new"], ORDER), _count_block(obj["duplicate"], ORDER)
+    clean["side"] = (_nested(obj["side"], SIDES, ORDER)
+                     if isinstance(obj["side"], dict) and set(obj["side"]) == set(SIDES) else None)
+    months = obj["month"]
+    if not isinstance(months, dict) or any(
+            not (isinstance(m, str) and (m == UNKNOWN_MONTH or MONTH_RE.fullmatch(m))) for m in months):
+        return None, "month 的月份不是 YYYY-MM"
+    clean["month"] = {m: _count_block_types(months[m]) for m in months}
+    if any(clean[k] is None for k in ("rarity", "type", "side", "new", "duplicate")) or any(
+            b is None for b in clean["month"].values()):
+        return None, "小计不合格：只能有约定的键，值只能是非负整数"
+    total = clean["total"]
+    counts = (("rarity", _total({"r": clean["rarity"]})), ("type", _total(clean["type"])),
+              ("side", _total(clean["side"])), ("month", _total_months(clean["month"])))
+    for name, n in counts:
+        if n != total:
+            return None, f"{name} 的箱数合计和 total 对不上"
+    if _total({"n": clean["new"], "d": clean["duplicate"]}) > total:
+        return None, "新增 + 重复 比 total 还多"
+    return clean, None
 
 
 def pick_latest(exports):

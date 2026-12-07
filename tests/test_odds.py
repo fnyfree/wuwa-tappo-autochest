@@ -392,6 +392,18 @@ A_ID, B_ID, C_ID = "0123456789abcdef", "fedcba9876543210", "0123456789abcdee"   
 A1 = make(A_ID, "2026-12-01", {"epic": 1, "rare": 2, "common": 7})
 A2 = make(A_ID, "2026-12-08", {"epic": 3, "rare": 6, "common": 21}, unidentified=4)        # 同一人更新后的
 B = make(B_ID, "2026-12-05", {"rare": 5, "uncommon": 5})
+odds.FIRST_DAY = REAL_FIRST_DAY                 # 物理上限按真实的第一天（2026-12-07）算
+try:
+    check("V4 箱数有物理上限（每天最多 96 箱，接口是匿名的，这一条挡住编出来的数据）：一天开不出 97 箱；"
+          "认出的和没认出的合起来算；跨天按天数放宽",
+          odds.MAX_PER_DAY == 96 and odds.validate_export(make(A_ID, "2026-12-07", {"common": 96})) is not None
+          and odds.check_export(make(A_ID, "2026-12-07", {"common": 97}))[1]
+          == "箱数超过了上限（每天最多 96 箱，1 天最多 96 箱）"
+          and odds.validate_export(make(A_ID, "2026-12-08", {"common": 97}, unidentified=95)) is not None
+          and odds.check_export(make(A_ID, "2026-12-08", {"common": 97}, unidentified=96))[1]
+          == "箱数超过了上限（每天最多 96 箱，2 天最多 192 箱）")
+finally:
+    odds.FIRST_DAY = date(2026, 9, 1)
 merged, rejected = odds.merge_exports([A1, A2, B, {"junk": True}, "x"])
 check("M1 同一个贡献者的多份导出只算最新的一份（不重复累计）；坏文件拒收并计数",
       rejected == 2 and merged["contributors"] == 2 and merged["total"] == 40

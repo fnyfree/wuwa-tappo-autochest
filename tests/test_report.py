@@ -280,6 +280,126 @@ check("R15 read_popup：连接出错或返回不是字典时给 None",
       rewards.read_popup(NoNet()) is None and rewards.read_popup(EvalRaises()) is None)
 
 
+# ============================ G. 背包快照（开箱后页面自己刷新背包的那条响应） ============================
+BAG = json.dumps({"code": 0, "message": "Success", "request_id": "r-1", "data": [
+    {"asset_code": "1004", "asset_id": 1094, "asset_name": "role_1606_1004.png", "asset_type": "character_skin",
+     "is_collect": 0, "quantity": 2, "star_level": 1, "region_code": "", "series_name": "1004",
+     "rarity": "common", "role_id": "1606"},
+    {"asset_name": "accessory_1000.png", "asset_type": "accessory_atlas", "quantity": 1, "rarity": "Rare", "asset_id": 9},
+    {"asset_name": "emote_1102_happy.png", "asset_type": "emote", "quantity": 3, "rarity": "Uncommon"},
+    {"asset_name": "emote_none.png", "asset_type": "emote", "quantity": 0, "rarity": "common"},      # 没有的：件数是 0
+    {"asset_name": "hat_1.png", "asset_type": "hat", "quantity": 2, "rarity": "common"},             # 类型不认识
+    {"asset_name": "emote_b.png", "asset_type": "emote", "quantity": True},                          # 布尔不是件数
+    {"asset_name": "emote_c.png", "asset_type": "emote", "quantity": -1},
+    {"asset_name": "emote_d.png", "asset_type": "emote", "quantity": "2"},
+    {"asset_name": 5, "asset_type": "emote", "quantity": 2},                                       # 名字不是字符串
+    {"asset_name": "emote_e.png", "asset_type": "emote", "quantity": 2, "rarity": 7},                # 稀有度不是字符串
+    "junk", None]})
+bag_items = rewards.parse_bag_response(BAG)
+check("G  解析背包列表：每件只留 键/类型/稀有度/件数，类型别名归一、稀有度统一小写；"
+      "件数不大于 0 的、不是整数的、类型不认识的、不是字典的都丢掉；字段不是字符串也不崩",
+      bag_items == [{"key": "character_skin:role_1606_1004", "type": "character_skin", "rarity": "common", "quantity": 2},
+                    {"key": "accessory:accessory_1000", "type": "accessory", "rarity": "rare", "quantity": 1},
+                    {"key": "emote:emote_1102_happy", "type": "emote", "rarity": "uncommon", "quantity": 3},
+                    {"key": "emote:emote_e", "type": "emote", "rarity": None, "quantity": 2}])
+check("G1b 不是这个接口的响应（data 是字典）/ data 不是列表 / 不是 JSON → None；空背包 → []",
+      rewards.parse_bag_response(BODY) is None and rewards.parse_bag_response('{"data": {"a": 1}}') is None
+      and rewards.parse_bag_response('{"code":10002,"message":"x","data":null}') is None
+      and rewards.parse_bag_response("nope") is None and rewards.parse_bag_response(None) is None
+      and rewards.parse_bag_response('{"data": []}') == [])
+
+
+class NetBodies(Net):
+    """每个请求各给各的正文"""
+
+    def __init__(self, bodies):
+        super().__init__([], None)
+        self.bodies = bodies
+
+    def call(self, method, **params):
+        self.calls.append((method, params))
+        if method == "Network.getResponseBody":
+            if params.get("requestId") not in self.bodies:
+                raise RuntimeError("No resource with given identifier found")
+            return {"body": self.bodies[params["requestId"]], "base64Encoded": False}
+        return {}
+
+
+net = NetBodies({"o1": BODY, "b1": BAG, "b2": BAG.replace('"quantity": 2', '"quantity": 4', 1)})
+cap = rewards.OpenCapture(net)
+cap.start()
+net.ev = [
+    {"method": "Network.requestWillBeSent", "params": {"requestId": "b0", "request": {
+        "url": "https://x/api/frontend/bags/list", "method": "POST"}}},
+    {"method": "Network.loadingFailed", "params": {"requestId": "b0"}},                         # 这一条加载失败：不取
+    {"method": "Network.requestWillBeSent", "params": {"requestId": "o1", "request": {
+        "url": "https://x/api/frontend/chests/open", "method": "POST"}}},
+    {"method": "Network.loadingFinished", "params": {"requestId": "o1"}},
+    {"method": "Network.requestWillBeSent", "params": {"requestId": "b1", "request": {
+        "url": "https://x/api/frontend/bags/list", "method": "POST"}}},
+    {"method": "Network.loadingFinished", "params": {"requestId": "b1"}},
+    {"method": "Network.requestWillBeSent", "params": {"requestId": "n1", "request": {"url": "https://x/other/list"}}},
+    {"method": "Network.loadingFinished", "params": {"requestId": "n1"}},                        # 不相关的请求：不碰
+    {"method": "Network.requestWillBeSent", "params": {"requestId": "b2", "request": {
+        "url": "https://x/api/frontend/bags/list", "method": "POST"}}},
+    {"method": "Network.loadingFinished", "params": {"requestId": "b2"}}]
+got = cap.poll()
+check("G2 开箱时顺手收背包：同一条连接上 chests/open 的响应进 data、bags/list 的响应进 bag（页面会请求两次，留最后拿到的）；"
+      "加载失败的不取、不相关的请求不碰、取过的不再取",
+      got and got["asset_id"] == 602 and cap.bag and cap.bag[0]["quantity"] == 4 and len(cap.bag) == 4
+      and [p["requestId"] for m, p in net.calls if m == "Network.getResponseBody"] == ["o1", "b1", "b2"]
+      and cap.poll() is got and len([c for c in net.calls if c[0] == "Network.getResponseBody"]) == 3)
+cap.stop()
+net = NetBodies({"b1": BAG})
+net.call = lambda method, **p: ({"body": base64.b64encode(BAG.encode("utf-8")).decode(), "base64Encoded": True}
+                                if method == "Network.getResponseBody" else {})
+cap = rewards.OpenCapture(net)
+cap.start()
+net.ev = [{"method": "Network.requestWillBeSent", "params": {"requestId": "b1", "request": {"url": "https://x/bags/list"}}},
+          {"method": "Network.loadingFinished", "params": {"requestId": "b1"}}]
+check("G2b base64 编码的背包正文也能解回来；没开 Network 域时 poll 不做事",
+      cap.poll() is None and cap.bag == bag_items and rewards.OpenCapture(NoNet()).bag is None)
+
+BAGF = _tmp / "bag.json"
+rewards.save_bag(bag_items, 1700000000.5, BAGF)
+raw = BAGF.read_text(encoding="utf-8")
+check("G3 存背包快照：{v, ts, items: {物品键: {type, rarity, quantity}}}，紧凑的一行 JSON，先写临时文件再替换",
+      json.loads(raw) == {"v": 1, "ts": 1700000000.5, "items": {it["key"]: {k: it[k] for k in ("type", "rarity", "quantity")}
+                                                               for it in bag_items}}
+      and "\n" not in raw and not BAGF.with_name("bag.json.tmp").exists())
+BAG_BAD = _tmp / "bag_bad.json"
+BAG_BAD.write_text("{nope", encoding="utf-8")
+broken = rewards.load_bag(BAG_BAD) is None
+BAG_BAD.write_text('{"v":1,"items":{"emote:a":{"type":"emote","rarity":"common","quantity":1}}}', encoding="utf-8")
+no_ts = rewards.load_bag(BAG_BAD) is None                 # 没有时刻
+BAG_BAD.write_text(json.dumps({"v": 1, "ts": "yesterday", "items": {}}), encoding="utf-8")
+check("G4 读背包快照：读回和存的一样；文件不存在 / 坏文件 / 没有 ts / ts 不是数字 → None",
+      rewards.load_bag(BAGF) == {"ts": 1700000000.5, "items": json.loads(raw)["items"]}
+      and rewards.load_bag(_tmp / "missing.json") is None and rewards.load_bag(_tmp / "nope" / "b.json") is None
+      and broken and no_ts and rewards.load_bag(BAG_BAD) is None)
+BAG_BAD.write_text(json.dumps({"v": 1, "ts": "yesterday", "items": {}}), encoding="utf-8")
+BAG_BAD.write_text(json.dumps({"v": 1, "ts": 5, "items": {
+    "emote:a": {"type": "emote_atlas", "rarity": "Rare", "quantity": 2},
+    "emote:b": {"type": "emote", "rarity": "legendary", "quantity": 1},      # 不认识的稀有度 → 没认出
+    "hat:c": {"type": "hat", "rarity": "common", "quantity": 1},             # 不认识的类型 → 丢
+    "emote:d": {"type": "emote", "rarity": "common", "quantity": 0},         # 没有的 → 丢
+    "emote:e": {"type": "emote", "rarity": "common", "quantity": "2"},
+    "emote:f": {"type": "emote", "rarity": True, "quantity": 3},             # 稀有度不是字符串：当没认出，不崩
+    "emote:g": {"type": 5, "rarity": "common", "quantity": 3},
+    "emote:h": "junk"}}), encoding="utf-8")
+check("G4b 读的时候顺手规范化：类型别名归一、稀有度统一小写；不认识的稀有度记成没认出，"
+      "不认识的类型 / 件数不对 / 不是字典的丢掉",
+      rewards.load_bag(BAG_BAD) == {"ts": 5, "items": {
+          "emote:a": {"type": "emote", "rarity": "rare", "quantity": 2},
+          "emote:b": {"type": "emote", "rarity": None, "quantity": 1},
+          "emote:f": {"type": "emote", "rarity": None, "quantity": 3}}})
+BAG_BAD.write_text('{"ts": 5, "items": []}', encoding="utf-8")
+BAG_BAD2 = _tmp / "bag_deep.json"
+BAG_BAD2.write_text('{"ts": 5, "items": ' + "[" * 2000 + "]" * 2000 + '}', encoding="utf-8")
+check("G4c items 不是字典、嵌套得太深：都返回 None，不抛异常",
+      rewards.load_bag(BAG_BAD) is None and rewards.load_bag(BAG_BAD2) is None)
+
+
 # ============================ P. 汇总 ============================
 NOW = datetime(2026, 12, 7, 12, 0)
 
@@ -376,7 +496,7 @@ check("P2f 爆率统计用的是全部记录，不受 30 天窗口限制：窗�
       and data["total"]["identified"] == 5 and sorted(od["month"]) == ["2026-11", "2026-12"]
       and od["side"] == {"left": {"rare": 2, "common": 1}, "right": {"rare": 1, "common": 2}})
 page = report.render(data)
-sec = page[page.index("<h2>爆率统计</h2>"):page.index("<h2>每天开了什么</h2>")]
+sec = page[page.index("<h2>爆率统计</h2>"):page.index("<h2>收集与合成</h2>")]
 check("P2g 网页里的「爆率统计」：排在每日开箱之后；写明箱数和样本还少的提醒；四种颜色各一行（箱数/占比/区间/平均多少箱出一个）",
       page.index("<h2>每日开箱</h2>") < page.index("<h2>爆率统计</h2>") < page.index("<h2>每天开了什么</h2>")
       and "基于 6 箱认出内容的开箱（另有 1 箱没认出内容，不计入）。样本还少（不到 200 箱），数字波动会很大" in sec
@@ -425,10 +545,92 @@ check("P4 战报文件不存在时 refresh_if_exists 不凭空创建", report.re
 out.parent.mkdir()
 out.write_text("old", encoding="utf-8")
 check("P4b 文件已存在时刷新它", report.refresh_if_exists(out) is True and "<h1>" in out.read_text(encoding="utf-8"))
-path, data2 = report.generate(_tmp / "g.html", now=NOW, history=hist, registry=registry, log_file=_tmp / "none.log")
+path, data2 = report.generate(_tmp / "g.html", now=NOW, history=hist, registry=registry, log_file=_tmp / "none.log",
+                              bag_file=_tmp / "none.json")      # 快照文件也指向临时目录：真实的 tappo_bag.json 存不存在都不影响
 check("P4c generate：写到指定位置，先写临时文件再替换，不留 .tmp",
       path == _tmp / "g.html" and path.exists() and data2["total"]["chests"] == 6
-      and not (_tmp / "g.html.tmp").exists())
+      and not (_tmp / "g.html.tmp").exists() and data2["bag"] is None)        # 没有快照文件：这一栏空着
+
+# ============================ B. 收集与合成（背包快照） ============================
+BAG_TS = ts(7, 9)
+bag = {"ts": BAG_TS, "items": {
+    "character_skin:role_1606_1004": {"type": "character_skin", "rarity": "common", "quantity": 2},
+    "character_skin:role_1607_1005": {"type": "character_skin", "rarity": "rare", "quantity": 1},
+    "accessory:accessory_1000": {"type": "accessory", "rarity": "rare", "quantity": 1},
+    "accessory:accessory_1001": {"type": "accessory", "rarity": "common", "quantity": 13},
+    "emote:emote_1102_happy": {"type": "emote", "rarity": "uncommon", "quantity": 5},
+    "emote:emote_1102_angry": {"type": "emote", "rarity": "common", "quantity": 1},
+    "emote:emote_x": {"type": "emote", "rarity": "common", "quantity": 11},
+    "emote:emote_y": {"type": "emote", "rarity": None, "quantity": 2}}}          # 稀有度没认出
+s = report.bag_summary(bag)
+zero = {"kinds": 0, "copies": 0, "spare": 0}
+check("B  背包小计：种数 / 件数 / 多出来的件数（每件留 1 件）；按类型、按稀有度各一份；"
+      "可当材料的按（类型, 稀有度）归堆，稀有度没认出的不算材料",
+      s["total"] == {"kinds": 8, "copies": 36, "spare": 28}
+      and s["by_type"]["character_skin"] == {"kinds": 2, "copies": 3, "spare": 1, "rarity": {"common": 1, "rare": 1}}
+      and s["by_type"]["accessory"] == {"kinds": 2, "copies": 14, "spare": 12, "rarity": {"rare": 1, "common": 1}}
+      and s["by_type"]["emote"] == {"kinds": 4, "copies": 19, "spare": 15, "rarity": {"uncommon": 1, "common": 2, None: 1}}
+      and s["by_rarity"]["common"] == {"kinds": 4, "copies": 27, "spare": 23}
+      and s["by_rarity"]["rare"] == {"kinds": 2, "copies": 2, "spare": 0}
+      and s["by_rarity"]["uncommon"] == {"kinds": 1, "copies": 5, "spare": 4} and s["by_rarity"]["epic"] == zero
+      and s["unknown"] == {"kinds": 1, "copies": 2, "spare": 1}
+      and s["groups"] == {("character_skin", "common"): 1, ("accessory", "common"): 12,
+                          ("emote", "uncommon"): 4, ("emote", "common"): 10}
+      and report.bag_summary(None)["total"] == zero and report.bag_summary({"items": {}})["groups"] == {}
+      and report.bag_summary({"items": {"hat:x": {"type": "hat", "rarity": "common", "quantity": 9}}})["total"]
+      == {"kinds": 1, "copies": 9, "spare": 8})
+check("B1b 合成次数的说法：够 N 次就说 N 次，离下一次还差几件也带上；不够一次就说还差几件",
+      [report._craft_text(n, need) for n, need in
+       ((20, 10), (23, 10), (4, 5), (0, 5), (12, 10), (12, 5), (10, 10), (1, 10))]
+      == ["2 次", "2 次（再攒 7 件多 1 次）", "还差 1 件", "还差 5 件", "1 次（再攒 8 件多 1 次）", "2 次（再攒 3 件多 1 次）",
+          "1 次", "还差 9 件"])
+ROW = '<tr><td class="n">{}</td><td class="n">{}</td><td class="n">{}</td><td class="n">{}</td><td class="n">{}</td>' \
+      '<td class="n">{}</td><td class="n">{}</td><td class="n">{}</td><td class="n">{}</td></tr>'
+sec = report._bag_section(bag)
+check("B2 网页里的「收集与合成」：快照时刻、已收集多少种多少件、多出来多少件、最多能升阶 / 平阶几次；"
+      "收集进度表按类型 + 合计，再按 金 / 紫 / 蓝 / 绿 / 未识别 拆种数",
+      "背包快照：12-07 09:00 取自页面自己刷新的背包列表" in sec
+      and "已收集 <b>8</b> 种，共 <b>36</b> 件" in sec and "多出来的 <b>28</b> 件" in sec
+      and "升阶 <b>2</b> 次、平阶 <b>4</b> 次" in sec and sec.count("<table>") == 2
+      and ROW.format("角色", 2, 3, 1, "", 1, "", 1, "") in sec and ROW.format("配件", 2, 14, 12, "", 1, "", 1, "") in sec
+      and ROW.format("表情", 4, 19, 15, "", "", 1, 2, 1) in sec and ROW.format("合计", 8, 36, 28, "", 2, 1, 4, 1) in sec
+      and "已收集（种）" in sec and "多出来（件）" in sec and "tappo_bag.json" not in sec)
+CRAFT = ('<tr><td class="n">{}</td><td class="n"><span class="dot" style="background:var(--{})"></span>{}</td>'
+         '<td class="n">{}</td><td class="n">{}</td><td class="n">{}</td></tr>')
+check("B3 合成表：按（类型, 稀有度）列出可用材料，升阶（每 10 件）、平阶（每 5 件）各能合成几次，最后合计；"
+      "写明规则、两者用的是同一批材料、最高一档不能升阶",
+      CRAFT.format("角色", "common", "绿（普通）", 1, "还差 9 件", "还差 4 件") in sec
+      and CRAFT.format("配件", "common", "绿（普通）", 12, "1 次（再攒 8 件多 1 次）", "2 次（再攒 3 件多 1 次）") in sec
+      and CRAFT.format("表情", "uncommon", "蓝（精良）", 4, "还差 6 件", "还差 1 件") in sec
+      and CRAFT.format("表情", "common", "绿（普通）", 10, "1 次", "2 次") in sec
+      and '<tr><td class="n">合计</td><td></td><td class="n">28</td><td class="n">2 次</td><td class="n">4 次</td></tr>' in sec
+      and sec.count('<td class="n"><span class="dot"') == 4 and "可用材料" in sec
+      and "每 10 件随机合成 1 件高一档的（升阶），每 5 件随机合成 1 件同档的（平阶）" in sec
+      and "次数不能相加" in sec and "稀有度最高的一档不能升阶" in sec)
+one = {"ts": BAG_TS, "items": {"emote:emote_1102_angry": bag["items"]["emote:emote_1102_angry"]}}
+check("B3b 每种只有一件、没有多出来的：说明暂时合成不了，次数都是 0；快照时刻离谱就写「时刻未知」",
+      "还没有多出来的收集物，暂时合成不了。" in report._bag_section(one)
+      and "升阶 <b>0</b> 次、平阶 <b>0</b> 次" in report._bag_section(one)
+      and "时刻未知" in report._bag_section(dict(bag, ts=10 ** 40))
+      and "时刻未知" in report._bag_section(dict(bag, ts=None)))
+check("B4 没有快照（还没开过箱 / 文件读不了）：这一栏只给一句说明和让它出现的办法，没有表格",
+      report._bag_section(None).startswith('<div class="panel empty">还没有背包快照。')
+      and "python tappo.py restart" in report._bag_section(None)
+      and report._bag_section({"ts": 1, "items": {}}) == report._bag_section(None)
+      and "<tr" not in report._bag_section(None) and "<table" not in report._bag_section(None))
+page_bag = report.render(dict(data, bag=bag))
+check("B5 整页：「收集与合成」排在「爆率统计」之后、「每天开了什么」之前；比没有快照时多 11 行"
+      "（收集进度 3 个类型 + 合计 + 表头，合成 4 行 + 合计 + 表头），标签照样全部配对",
+      page_bag.index("<h2>爆率统计</h2>") < page_bag.index("<h2>收集与合成</h2>") < page_bag.index("<h2>每天开了什么</h2>")
+      and page_bag.count("<tr") == 31 + 11 + 11
+      and all(len(re.findall(r"<%s[\s>]" % tag, page_bag)) == page_bag.count("</%s>" % tag)
+              for tag in ("div", "table", "tr", "td", "th", "span", "main", "b")))
+path, data3 = report.generate(_tmp / "b.html", now=NOW, history=hist, registry=registry,
+                              log_file=_tmp / "none.log", bag_file=BAGF)
+check("B6 generate 读指定的快照文件：这一栏有内容（G 里存的那份：4 种 8 件）；文件不存在就是空的",
+      data3["bag"] == rewards.load_bag(BAGF) and "已收集 <b>4</b> 种，共 <b>8</b> 件" in path.read_text(encoding="utf-8")
+      and report.generate(_tmp / "b2.html", now=NOW, history=hist, registry=registry,
+                          log_file=_tmp / "none.log", bag_file=_tmp / "missing.json")[1]["bag"] is None)
 
 after_files = listing()
 check("P5 整个测试没有在项目目录里新增或改动任何文件（记录、物品表、战报都只写临时目录）",

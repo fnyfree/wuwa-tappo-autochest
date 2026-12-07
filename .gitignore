@@ -5,10 +5,18 @@ tappo_watch_state.json
 config.json
 # 开箱记录、物品名称表、战报网页、去敏导出：属于这台电脑的运行数据
 # （tappo_export.json 里只有汇总数字，可以公开发布——但要由使用者自己决定发不发，所以同样不入库）
+# tappo_bag.json 是整个背包的快照（物品名 + 件数），只在本机的战报里用，更不能入库
 tappo_history.jsonl
 tappo_items.json
 tappo_report.html
 tappo_export.json
+tappo_bag.json
+# 社区服务器的地址（想换一台服务器时才需要建这个文件）
+community.json
+
+# 服务端在本地装依赖时生成的目录
+server/tappo-odds/node_modules/
+server/tappo-odds/package-lock.json
 
 # Python
 __pycache__/

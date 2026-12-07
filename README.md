@@ -9,9 +9,11 @@
 
 - 零第三方依赖：只需要 Windows + Python，不用 `pip install` 任何东西
 - 对系统的改动只有两处（一条注册表值、一个计划任务），`uninstall` 全部还原，[明细在此](#它对系统做了什么)
-- 不模拟键盘鼠标，不改游戏客户端，不读游戏文件，不向任何服务器发送数据
+- 不模拟键盘鼠标，不改游戏客户端，不读游戏文件；守护**从不联网**，不向任何服务器发送数据
+  （整个工具里只有你主动运行 `submit` / `community` 这两个命令时才联网，见[社区总概率](#社区总概率)）
 - 每开一箱都记下开了什么，一张[战报网页](#开箱战报)看清每天开了多少、得了什么
 - 金 / 紫 / 蓝 / 绿各出多少，[爆率统计](#爆率统计)直接看；能导出一份不含任何账号信息的汇总，用来合算大家的总概率
+- [收集与合成](#收集与合成)：已收集多少、多出来多少、按游戏里的合成规则还能升阶 / 平阶几次（背包快照只留在本机）
 
 ## 目录
 
@@ -22,6 +24,8 @@
 - [日常使用](#日常使用)
 - [开箱战报](#开箱战报)
 - [爆率统计](#爆率统计)
+- [收集与合成](#收集与合成)
+- [社区总概率](#社区总概率)
 - [配置](#配置)
 - [它对系统做了什么](#它对系统做了什么)
 - [Tappo 官方更新时怎么办](#tappo-官方更新时怎么办)
@@ -47,6 +51,8 @@ WuwaTappo（鸣潮 Tappo 桌宠）左右各有一个宝箱，每个 30 分钟冷
 | 自我保护 | 同一时间只会有一个守护；主循环卡死超过 15 分钟自动转储现场并重启自己 |
 | 开箱战报 | 每开一箱记下开出的物品、稀有度、是新增还是重复；`python tappo.py report`（或双击 `查看战报.bat`）生成一张离线网页，见 [开箱战报](#开箱战报) |
 | 爆率统计 | 各颜色（稀有度）的占比和置信区间，在战报网页里直接看；`python tappo.py export` 导出一份只有汇总数字的文件，见 [爆率统计](#爆率统计) |
+| 收集与合成 | 每次开箱后顺手记下页面自己刷新的背包列表；战报里看已收集多少、各颜色多少、按合成规则还能升阶 / 平阶几次。快照只在本机，不进导出，见 [收集与合成](#收集与合成) |
+| 社区总概率 | `python tappo.py submit` 把去敏导出交到社区服务器，自动和大家的合在一起；`community` 只看不交。两个命令都只在你运行时才联网，见 [社区总概率](#社区总概率) |
 | 官方更新修复 | Tappo 官方更新卡住时一键完成（见 [Tappo 官方更新时怎么办](#tappo-官方更新时怎么办)） |
 | 体检 | `status` 一条命令看清全局，发现问题直接给出对应的处理命令 |
 
@@ -103,6 +109,8 @@ WuwaTappo（鸣潮 Tappo 桌宠）左右各有一个宝箱，每个 30 分钟冷
 | 看看是不是一切正常 | `查看状态.bat` |
 | 看最近发生了什么 | `查看日志.bat` |
 | 看每天开了什么 | `查看战报.bat` |
+| 把自己的数据算进大家的总概率 | `提交爆率数据.bat` |
+| 看大家合在一起的总概率 | `查看社区爆率.bat` |
 | 重启守护 | `重启守护.bat` |
 | Tappo 官方更新卡住了 | `更新Tappo.bat` |
 | 彻底卸载 | `卸载开机自启.bat` |
@@ -120,6 +128,8 @@ python tappo.py log [-n 行数] [-f]  看日志（-f 持续跟踪，Ctrl+C 退�
 python tappo.py stats [天数]         每天开了多少箱、周期踩得准不准
 python tappo.py report               生成开箱战报网页（每天开了什么、各颜色占比）并用浏览器打开
 python tappo.py export [--stdout]    去敏导出爆率统计：只有汇总数字，可以公开
+python tappo.py submit [--dry-run]   把去敏导出提交到社区服务器（会联网：先摆出要发的内容，确认后才发）
+python tappo.py community            看大家合在一起的总概率（会联网，只下载）
 python tappo.py config [set|unset]  查看 / 修改 config.json
 python tappo.py update              Tappo 官方更新卡住时一键完成（需要点一次 UAC）
 python tappo.py run [--once]        前台运行守护，看实时输出（调试用）
@@ -149,6 +159,7 @@ python tappo.py run [--once]        前台运行守护，看实时输出（调�
 
 - **每日开箱**：最近 30 天每天开了几箱，按稀有度（史诗 / 稀有 / 精良 / 普通）分层
 - **爆率统计**：各颜色占多少、按类型和左右箱再拆一次，见下一节
+- **收集与合成**：背包里已收集多少、多出来多少、还能合成几次，见[收集与合成](#收集与合成)
 - **每天开了什么**：每一天开出过的物品、各多少次、哪几次是新增
 - **开出的收集物**：这段时间开出过的每一件（图片、中文名、类型、稀有度、次数、首次得到的日期）
 - **最近的开箱**：一条时间线
@@ -162,10 +173,11 @@ python tappo.py run [--once]        前台运行守护，看实时输出（调�
 - "开了几箱"取自守护日志，从装上本工具第一天起就有；"开出的是什么"取自开箱记录，**从 1.1.0 起**才有。
   所以升级前的日子在战报里只有数量（图里是浅灰色），没有物品。
 - 每次开箱，守护会记下页面自己发出的那条开箱请求的响应（物品名、类型、稀有度）和奖励弹窗
-  （图片、新增还是重复）。物品的中文名靠页面从它自己的资源服务器读一份公开的静态词典。
+  （图片、新增还是重复），以及页面紧接着自己刷新背包的那条请求的响应（每件收集物的类型、稀有度、件数）。
+  物品的中文名靠页面从它自己的资源服务器读一份公开的静态词典。
   这些都是只读的，Tappo 更新后如果结构变了，战报会如实显示"没认出"，**开箱本身不受影响**。
-- 相关文件都在本目录：`tappo_history.jsonl`（开箱记录，每箱一行）、`tappo_items.json`（物品名称表）。
-  删掉它们只是丢掉历史，守护会从头记。
+- 相关文件都在本目录：`tappo_history.jsonl`（开箱记录，每箱一行）、`tappo_items.json`（物品名称表）、
+  `tappo_bag.json`（最近一次的背包快照）。删掉它们只是丢掉历史，守护会从头记。
 
 ## 爆率统计
 
@@ -215,10 +227,14 @@ python tappo.py export --stdout     只打印 JSON，不写文件
 于是只算最新的一份，不会重复累计。介意的话删掉 `tappo_items.json` 里的 `contributor` 一项，
 下次导出会生成一个新的——代价是新旧两份导出会被当成两个人。
 
-想把自己的数据算进大家的总概率：在本仓库新建一个「提交爆率数据」Issue，把 `tappo_export.json` 的全文贴进去
-（模板会提醒你先自己打开看一遍）。贴之前请确认文件里只有上表那些内容。
+想把自己的数据算进大家的总概率，两条路，任选：
 
-**合并大家的数据**（维护汇总的人用）：
+- **自动**：`python tappo.py submit`（或双击 `提交爆率数据.bat`）把导出交到社区服务器，服务器按同样的规则校验、合并。
+  这是整个工具里唯一会联网的地方，见[社区总概率](#社区总概率)。
+- **手动**：在本仓库新建一个「提交爆率数据」Issue，把 `tappo_export.json` 的全文贴进去（模板会提醒你先自己打开看一遍），
+  维护者用下面的工具合并。贴之前请确认文件里只有上表那些内容。
+
+**合并大家的数据**（维护汇总的人用，`submit` 的服务器端用的也是这一套规则）：
 
 ```text
 python tools/merge_stats.py 提交/                       打印汇总，以及每一份文件的处理结果
@@ -228,9 +244,69 @@ python tools/merge_stats.py 提交/ --md 总概率.md          另存成可以�
 
 - 别人交来的文件是**不可信输入**。只认上表那 11 个键里的非负整数：多一个键（比如夹带昵称）、
   少一个键、各块的箱数和总数对不上、日期或箱数不合理，整份拒收，并说明是哪一块不对。
+- 箱数还有**物理上限**：一天最多 96 箱（左右各 48 箱），所以"记录功能上线才一天就开了两千箱"的文件一定是编的。
 - 同一个 `contributor` 的多份导出只算**最新**的一份；同一天的取箱数多的。
-- 数字的真假没法验证——谁都可以手写一份 JSON。所以工具会把每一份的处理结果逐行打印出来
+- 数字的真假没法验证——谁都可以手写一份 JSON，物理上限只挡得住最离谱的。所以工具会把每一份的处理结果逐行打印出来
   （谁的、哪天的、多少箱、有没有算进去），发布汇总时把这些行一并附上，别人才能核对。
+
+## 收集与合成
+
+战报网页里「爆率统计」下面有一节**收集与合成**。每次开箱后，页面自己会刷新一次背包列表；守护顺手把那条响应记下来
+（只留每件收集物的类型、稀有度、持有件数），存成本目录的 `tappo_bag.json`，战报据此显示：
+
+- **收集进度**：已收集多少种、共多少件，按类型（角色 / 配件 / 表情）和颜色再拆一次。
+- **还能合成几次**：规则同游戏里的「合成」页——同一类型、同一稀有度的收集物，每 10 件随机合成 1 件高一档的（升阶），
+  每 5 件随机合成 1 件同档的（平阶）；每件要留 1 件，多出来的（持有件数 − 1）才能当材料。
+
+几个要点：
+
+- 快照**只留在本机**：它是你整个背包的清单，不进 `export` 的导出，`submit` 也不会发送它。
+- 两种合成用的是同一批材料，次数不能相加；这里算的是"按现在的背包最多能合成几次"的上限。
+- 该类型里稀有度最高的一档不能升阶。本工具看不到图鉴的全貌，所以每一档都按能升阶算了——如果某个类型的「稀有」
+  已经是最高一档，它的升阶次数要扣掉。
+- 页面只在开箱后刷新背包，所以快照停在**上一次自动开箱那一刻**：你自己合成过、或者刚得到新东西，要等下一箱开完才会更新。
+- 刚升级到 1.3.0 时这一栏只有一句提示，守护开过一箱之后才有内容。守护要是升级前就启动着，先 `python tappo.py restart`。
+- 这一步出任何错都只记一行日志，不影响开箱。删掉 `tappo_bag.json` 只是丢掉快照，下次开箱会重新记。
+
+## 社区总概率
+
+一个人一天最多 96 箱，[靠一个人的数据得不到靠得住的数字](#爆率统计)。把上一节的导出交到一个社区服务器上，
+它按同样的规则校验、去重、合并，任何人都能随时看到合在一起的总概率。
+
+> **这是整个工具里唯一会联网的地方，而且只在你主动运行下面两个命令时才发生。** 守护从不联网；
+> 战报、`export`、`merge_stats.py` 都只读写本目录里的文件。
+
+```text
+python tappo.py submit --dry-run    只看会发出什么，不发
+python tappo.py submit              提交：先摆出要发的全部内容，回车确认后才发
+python tappo.py community           只看大家的总概率（只下载，不发送自己的数据）
+```
+
+双击 `提交爆率数据.bat` / `查看社区爆率.bat` 也是一样的。
+
+**你会交出什么**：就是 `python tappo.py export` 导出的那 11 个字段（见[爆率统计](#爆率统计)里的表）——汇总后的整数、
+导出日期和一个随机的贡献者编号。没有账号和昵称、没有设备信息、没有时间戳、没有任何一件物品的名字；
+背包快照（`tappo_bag.json`）也不会发。`submit` 发送之前会把要发的 JSON 原样打印出来，并说明下面这条，然后等你确认：
+
+> **服务器看得到你当前的 IP 地址和提交时间。** 导出文件本身不含这些，但任何联网都免不了这一条。
+
+**服务器怎么处理**（代码在 [`server/tappo-odds/`](server/tappo-odds/)，可以自己读，也可以自己部署一台）：
+
+- 先校验，规则和 `tools/merge_stats.py` 完全一样（含物理上限）。不合格的正文直接拒收，并把原因告诉提交的人。
+- 每个 `contributor` 只留最新的一份；再提交就覆盖上一次的，不会重复累计。
+- 存的只有导出里那 11 个字段和收到的那一天。不记 IP、不记请求头。
+- `GET` 返回大家合在一起的总概率；客户端收到后先校验结构，不对就不显示。
+
+**数字的真假没法验证**——匿名接口谁都能提交编好的数据。物理上限只挡得住最离谱的；贡献者多起来之后，
+个别造假的影响会被稀释，但不会消失。看总概率时也请带着区间看。
+
+**地址**：社区服务器的地址写在 `community.py` 的 `DEFAULT_URL` 里。**1.3.0 发布时它还是空的**——服务端的代码已经就绪
+（`server/tappo-odds/`），服务器本身要等维护者部署，地址会随之后的版本填上；在那之前这两个命令会提示
+「还没有配置社区服务器的地址」。想自己用一台（或者自己部署一台，步骤见 [server/tappo-odds/README.md](server/tappo-odds/README.md)）：
+在本目录建一个 `community.json`，写一行 `{"url": "https://你的地址/tappo-odds"}`；或者每次用 `--to 地址` 指定。
+地址必须是 `https`，不跟随重定向——数据只发给这个地址。连接走系统的代理设置。
+
+不想把数据发到任何地方？完全可以：Issue + `merge_stats.py` 那条路照常可用，这两个命令不运行就一个包都不发。
 
 ## 配置
 
@@ -263,7 +339,7 @@ python tappo.py config unset farm_enable      删掉某一项，回到默认值
 |---|---|---|---|---|
 | 1 | **注册表的一个值** | `HKCU\Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers` 下新增值：`C:\Program Files\WuwaTappo\WuwaTappo.exe` = `RUNASINVOKER`。作用：Tappo 的程序清单要求管理员权限，这个标志让它按普通权限启动——这是调试端口能生效、守护能接管它的前提。只影响 Tappo 这一个程序 | `install` | `uninstall`（如果这个值里还带有你自己的其他兼容性设置，只摘掉 `RUNASINVOKER`，其余保留） |
 | 2 | **一个计划任务** | 名为 `WuwaTappoAutoChest`：当前用户登录时，以普通权限运行 `pythonw.exe <本目录>\tappo_autochest.py`，工作目录是本目录；不限运行时长；失败后每 2 分钟重启、最多 3 次；已在运行时不重复启动 | `install` | `uninstall` |
-| 3 | **本目录里的文件** | `tappo_autochest.log`（运行日志）、`tappo_watch_state.json`（开箱时刻）、`config.json`（可选配置）、`tappo_history.jsonl` + `tappo_items.json`（开箱记录和物品名称表；后者里还有一个随机的贡献者编号）、`tappo_report.html`（战报网页，生成过才有）、`tappo_export.json`（去敏导出的汇总数字，跑过 `export` 才有）、`tappo_update.log`（跑过 update 才有）、`tappo_hang_dump.log`（守护卡死才有） | 守护 / `tappo.py` | 删除整个目录 |
+| 3 | **本目录里的文件** | `tappo_autochest.log`（运行日志）、`tappo_watch_state.json`（开箱时刻）、`config.json`（可选配置）、`tappo_history.jsonl` + `tappo_items.json`（开箱记录和物品名称表；后者里还有一个随机的贡献者编号）、`tappo_bag.json`（最近一次的背包快照：每件收集物的类型、稀有度、件数）、`tappo_report.html`（战报网页，生成过才有）、`tappo_export.json`（去敏导出的汇总数字，跑过 `export` 才有）、`community.json`（自己指定社区服务器地址才建，可选）、`tappo_update.log`（跑过 update 才有）、`tappo_hang_dump.log`（守护卡死才有） | 守护 / `tappo.py` | 删除整个目录 |
 
 除此之外它还会**启动和结束一些进程**，范围仅限于：
 
@@ -277,13 +353,17 @@ python tappo.py config unset farm_enable      删掉某一项，回到默认值
 **只读取、不写入**的东西：Tappo 自己的卸载登记（用来找安装位置）、更新安装器的日志
 （`%TEMP%\WuwaTappoInstaller\installer-shell-debug.log`）、进程列表、计划任务定义；
 另外为了记下开箱内容，会读页面的奖励弹窗、读页面 localStorage 里的资源服务器地址（一个网址），
-并在点击宝箱前后的几秒钟内打开调试连接的 Network 域，只为看页面自己发出的那条开箱请求的响应。
+并在点击宝箱前后的几秒钟内打开调试连接的 Network 域，只为看页面自己发出的那条开箱请求的响应、
+以及它紧接着刷新背包的那条请求的响应（都是取回页面自己收到的正文，不替页面发请求）。
 
-**网络**：本工具自己只连接本机的 `127.0.0.1:9223` / `[::1]:9223`（桌宠的调试端口），不向任何其他地址
-发起连接，不上报任何数据——字元入账是 Tappo 自己完成的。唯一的例外是取名：记下物品后，会让桌宠页面
-去它自己的资源服务器读一份公开的静态词典（`dict_host.json` → `zh.json`，页面启动时本来就读它），
-不带账号信息。战报、爆率统计、`export`、`merge_stats.py` 都只读写本目录里的文件，**不联网**；
-数据要不要发出去，由你自己决定。
+**网络**：守护只连接本机的 `127.0.0.1:9223` / `[::1]:9223`（桌宠的调试端口），**从不连别的地址、不上报任何数据**
+——字元入账是 Tappo 自己完成的。唯一的例外是取名：记下物品后，会让桌宠页面去它自己的资源服务器读一份
+公开的静态词典（`dict_host.json` → `zh.json`，页面启动时本来就读它），不带账号信息。
+战报、`export`、`merge_stats.py` 都只读写本目录里的文件，**不联网**。
+
+**只有 `python tappo.py submit` 和 `python tappo.py community` 会连外部的服务器**，而且只在你运行它们的时候：
+`submit` 把去敏导出的汇总数字发到社区服务器，`community` 从那里下载总概率；地址见[社区总概率](#社区总概率)，
+连接走系统的代理设置，不跟随重定向。数据要不要发出去，由你自己决定。
 
 **它不会做的事**：
 
@@ -367,6 +447,13 @@ python tools/scan_bundle.py
 | 战报里写「开了，但没认出内容」或图例里的「开了但没认出」 | Tappo 更新后弹窗结构或接口字段变了 | `python tools/scan_bundle.py` 看缺了什么；开箱不受影响 |
 | 战报的「爆率统计」写着样本还少 | 认出内容的开箱还不到 200 箱，区间很宽 | 不用处理，记录多了区间自己会收窄 |
 | 战报里没有「爆率统计」这一节 | 守护还是 1.2.0 之前启动的，或者还没生成过战报 | `python tappo.py restart`，再双击 `查看战报.bat` |
+| 战报的「收集与合成」只有一句提示 | 守护还是 1.3.0 之前启动的，或者升级后还没开过箱 | `python tappo.py restart`，开过一箱之后再 `查看战报.bat` |
+| 「收集与合成」里的数字是旧的 | 快照停在上一箱开完那一刻；你自己合成过或刚得到新东西 | 等下一箱开完自动更新（想立刻看就在游戏里合成后开一箱） |
+| `submit` / `community` 说「还没有配置社区服务器的地址」 | 内置的地址是空的，本目录也没有 `community.json` | 按[社区总概率](#社区总概率)建 `community.json`，或用 `--to 地址` 指定 |
+| `submit` 说「要提交的数据没通过本地校验」 | 导出内容和约定对不上（记录文件被改坏过，或工具版本混用） | 什么都没发。先跑 `python tappo.py export` 看报什么，仍不对就提 Issue |
+| `submit` 说「服务器拒收（HTTP 400：…）」 | 服务器那边校验没过（本地校验和它是一套规则，正常不会发生） | 把那句话和 `python tappo.py export --stdout` 的输出发个 Issue |
+| `submit` / `community` 说「连不上服务器」 | 网络 / 代理问题，或者服务器地址变了、还没部署 | 浏览器直接打开那个地址试试；`--to` 换地址 |
+| 「服务器返回 404」或「服务器的回复看不懂」 | 地址指到了别的东西（填错、填了旧域名、服务端还没部署） | 核对地址；部署见 [server/tappo-odds/README.md](server/tappo-odds/README.md) |
 | `python tappo.py export` 说物品表写不进去 | 目录只读，或被别的程序占着 | 贡献者编号存不下来就没法导出；处理好后重试 |
 | `tools/merge_stats.py` 拒收了某份文件 | 结构和约定不一致：被改过、不是本工具导出的、版本不兼容 | 看它打印的原因；让对方用 `python tappo.py export` 重新导出 |
 | `status` 说 `config.json` 有误 | 配置写错，守护拒绝启动 | 按提示改好，`python tappo.py config` 可直接看到每一项，然后 `restart` |
@@ -402,6 +489,18 @@ python tools/scan_bundle.py
 （工具名、日期、编号）之外出现别的字符串、小数、列表，或者任何物品的键和名字，测试就失败。
 文件很短，导出后自己打开看一遍最踏实。要不要把它发出去，完全由你决定。
 
+**「提交爆率数据」会不会泄露我的什么？**
+文件里只有上面说的那些汇总数字。但联网本身会让服务器看到你当前的 **IP 地址和提交时间**——任何上传都免不了这一条，
+所以 `submit` 会先把要发的 JSON 原样摆出来、把这一点写明白，等你确认才发；回 `n` 就什么都不发。
+贡献者编号是个随机数，不含账号信息，服务器靠它认出"同一个人的再次提交"，只留最新的一份。
+**提交之后尽量别换编号**：换了之后服务器会把新旧两份当成两个人，旧的那份得让维护者删掉。
+不想发就不发：Issue + `merge_stats.py` 那条路一直在。详见[社区总概率](#社区总概率)。
+
+**「收集与合成」里的次数准吗？**
+规则照搬游戏里的「合成」页（同类型同稀有度、10 件升阶 / 5 件平阶、每件留一件），算的是"按现在的背包最多能合成几次"。
+两种合成用的是同一批材料，次数不能相加；该类型里稀有度最高的一档不能升阶，而本工具看不到图鉴，
+所以每一档都按能升阶算了。快照停在上一箱开完那一刻，见[收集与合成](#收集与合成)。
+
 **为什么我的爆率和别人的不一样？**
 多半是样本少。不到几百箱，比例的波动本来就大，先看置信区间重不重叠；其次是记录时间不同
 （掉率可能随版本或活动变化，按月份的表能看出来）。左箱和右箱如果差得很远，也值得留意。
@@ -417,20 +516,25 @@ Tappo 本身、它的数据、你的字元都不受影响；之后手动启动 T
 
 ```text
 .
-├── tappo.py                 统一命令行入口：安装 / 卸载 / 启停 / 体检 / 日志 / 统计 / 战报 / 导出 / 配置 / 更新
+├── tappo.py                 统一命令行入口：安装 / 卸载 / 启停 / 体检 / 日志 / 统计 / 战报 / 导出 / 提交 / 配置 / 更新
 ├── tappo.bat                给双击用的 .bat 调用的分发器（负责找到 Python）
 ├── tappo_autochest.py       守护本体：开箱、攒字元、排程、失败处理、看门狗
-├── rewards.py               开箱奖励：读出"这一箱开了什么"、查物品中文名、写本地记录
-├── report.py                开箱战报：把记录汇成一张离线网页
+├── rewards.py               开箱奖励：读出"这一箱开了什么"、顺手记下背包快照、查物品中文名、写本地记录
+├── report.py                开箱战报：把记录汇成一张离线网页（含爆率统计、收集与合成）
 ├── odds.py                  爆率统计：占比和置信区间、去敏导出、合并多份导出时的校验
+├── community.py             社区总概率的客户端：提交去敏导出、取回大家的汇总。整个工具里只有它联网
 ├── cdp.py                   Chrome DevTools 协议客户端（含一个约 150 行的标准库 WebSocket 实现）
-├── 安装开机自启.bat 等 7 个  双击即用的入口，见上面的表格
+├── 安装开机自启.bat 等 9 个  双击即用的入口，见上面的表格
 ├── scripts/                 对系统做实际操作的 PowerShell 脚本
 │   ├── common.ps1             公共函数：找 Python、找 Tappo、找/停守护
 │   ├── daemon.ps1             守护与开机自启任务的管理（register / start / stop / restart / remove）
 │   ├── start_tappo.ps1        带调试端口启动 Tappo（守护调用；会先检查兼容性标志）
 │   ├── apply_update.ps1       官方更新修复（非提权部分）
 │   └── apply_update_elevated.ps1  官方更新修复（提权部分，由上一个脚本拉起）
+├── server/tappo-odds/       社区总概率的服务端：腾讯云开发 CloudBase 上的一枚云函数（不在本机运行）
+│   ├── rules.js               校验与合并的规则，和 odds.py 一一对应（有对拍测试）
+│   ├── index.js               HTTP 接口和数据库存取
+│   └── test/                  本地测试、对拍脚本、本机试运行用的小服务器
 ├── tools/
 │   ├── scan_bundle.py       Tappo 更新后的前端兼容性扫描（只读）
 │   └── merge_stats.py       把大家导出的爆率统计合起来算总概率（只读输入文件）
@@ -441,7 +545,8 @@ Tappo 本身、它的数据、你的字元都不受影响；之后手动启动 T
 ```
 
 运行后目录里还会多出日志、`tappo_watch_state.json`、开箱记录（`tappo_history.jsonl`、`tappo_items.json`）、
-可选的 `config.json`、战报网页和去敏导出（`tappo_export.json`），这些都已在 `.gitignore` 里。
+背包快照（`tappo_bag.json`）、可选的 `config.json` / `community.json`、战报网页和去敏导出（`tappo_export.json`），
+这些都已在 `.gitignore` 里。
 
 ## 开发与测试
 
@@ -449,15 +554,19 @@ Tappo 本身、它的数据、你的字元都不受影响；之后手动启动 T
 python tests/run_all.py
 ```
 
-五个测试文件，全部离线，不需要连真实的 Tappo：
+六个测试文件，全部离线，不需要连真实的 Tappo：
 
 | 文件 | 覆盖内容 |
 |---|---|
 | `tests/test_cdp.py` | WebSocket 客户端：帧编解码向量、握手、超时后连接不作废、分片重组、回应 ping、Closing 握手、事件缓冲。机器上如果装有第三方库 `websockets`，会多跑一项拿它当服务端的严格对照测试 |
-| `tests/test_report.py` | 开箱奖励：接口响应和弹窗字段的整理、物品中文名的拼法、本地记录文件、战报网页的内容与转义 |
+| `tests/test_report.py` | 开箱奖励：接口响应和弹窗字段的整理、物品中文名的拼法、本地记录文件、背包快照的解析 / 存取、战报网页的内容与转义（含收集与合成那一节） |
 | `tests/test_odds.py` | 爆率统计：置信区间（和独立算法逐个端点对照）、已知分布的抽样核对、导出文件里到底有什么、合并时的去重和拒收、合并工具的命令行 |
-| `tests/test_failure_policy.py` | 守护的失败处理（掉登录 / 重登 / 网络超时 / 连接异常 / 入账停滞）、开箱记录、配置校验、单实例锁、拉起失败的日志 |
+| `tests/test_failure_policy.py` | 守护的失败处理（掉登录 / 重登 / 网络超时 / 连接异常 / 入账停滞）、开箱记录与背包快照（存不上也不影响开箱）、配置校验、单实例锁、拉起失败的日志 |
+| `tests/test_server.py` | 社区总概率的两端：服务端的本地测试、和 Python 逐份对拍（含 600 份随机改坏的）、客户端的各种出错、在本机回环地址上真的走一遍 `submit` → 服务器 → `community` |
 | `tests/test_scripts.py` | 脚本与命令行的沙箱测试：用临时的任务名、临时注册表键和临时目录把"安装 → 启停 → 配置 → 战报 → 导出 → 卸载"真的跑一遍，并核对真实的任务和标志全程没被碰过 |
+
+`test_server.py` 里连服务端的那几项需要机器上有 Node.js（服务端的运行时）；没装会跳过它们，其余照常。
+它只连 `127.0.0.1` 上测试自己起的临时服务，不连外网。
 
 架构、约定、Tappo 更新后的适配流程见 [docs/development.md](docs/development.md)。
 
@@ -467,16 +576,19 @@ Unofficial automation for **WuwaTappo** (Kuro Games' Wuthering Waves desktop pet
 treasure chests the moment their 30-minute cooldown ends and tops up the "字元" currency when it runs low,
 so chests keep opening while you are away (96/day measured, the theoretical maximum).
 It also logs what every chest gave and turns that into an offline **loot report** web page, with
-**drop-rate statistics** per rarity (share, 95% confidence interval). `python tappo.py export` produces a
-de-identified file of aggregate counts only (no account, no timestamps, no item names), and
-`tools/merge_stats.py` combines such files into community-wide odds.
+**drop-rate statistics** per rarity (share, 95% confidence interval) and a **collection / synthesis** panel
+(how many collectibles you own and how many more upgrades the in-game fusion rules allow, from a local bag snapshot).
+`python tappo.py export` produces a de-identified file of aggregate counts only (no account, no timestamps, no item names);
+`tools/merge_stats.py` combines such files offline, and `python tappo.py submit` / `community` do the same through an
+optional community server (code in `server/tappo-odds`, a Tencent CloudBase function).
 
 - Windows 10/11 + Python 3.8+, **no third-party packages**
-- One entry point: `python tappo.py install|uninstall|start|stop|restart|status|log|stats|report|export|config|update|run`
+- One entry point: `python tappo.py install|uninstall|start|stop|restart|status|log|stats|report|export|submit|community|config|update|run`
   (plus double-click `.bat` wrappers with Chinese file names)
 - Touches the system in exactly two places — one `HKCU` compatibility-flag value and one scheduled task —
   both reverted by `uninstall`. No admin rights needed (one UAC prompt only in the optional update fixer).
-  It talks only to `127.0.0.1:9223`, the pet's own DevTools port, and simulates no keyboard/mouse input.
+  The daemon talks only to `127.0.0.1:9223`, the pet's own DevTools port, simulates no keyboard/mouse input,
+  and never contacts any other host. Only the two commands you run yourself, `submit` and `community`, use the network.
 - **Use at your own risk.** The currency top-up calls the pet page's own click counter; it is not an
   officially sanctioned way to earn currency. Disable it with `python tappo.py config set farm_enable false`.
 - Documentation is in Chinese (the app itself is Chinese-only).

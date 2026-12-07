@@ -75,6 +75,7 @@ OPEN_POLL_SEC = 0.4
 OPEN_WAIT_SEC = 12
 STATE_EVERY_TICKS = 5
 POPUP_GRACE_SEC = 3.0      # 已经确认开箱成功后，再等弹窗/开箱接口响应多久
+BAG_WAIT_SEC = 2.0         # 同上：再等页面自己刷新背包的响应多久（只给战报里的背包快照用）
 # pythonw 是无控制台进程，它调起的 tasklist/powershell 等控制台程序会各闪一个黑窗；
 # 重连循环里每 30 秒一弹，用户桌面会被闪屏——所有子进程一律加 CREATE_NO_WINDOW
 NO_WINDOW = subprocess.CREATE_NO_WINDOW
@@ -412,13 +413,19 @@ def _read_popup(cdp):
         return None
 
 
-def _record_opening(cdp, side, api, popup, ts):
-    """开箱成功后：把这一箱开了什么写进本地记录，并刷新战报网页（如果用户生成过）。
+def _record_opening(cdp, side, api, popup, ts, bag=None):
+    """开箱成功后：把这一箱开了什么写进本地记录，顺手存一份背包快照（页面刷新背包的响应已经到手的话），
+    再刷新战报网页（如果用户生成过）。
     到这里开箱已经完成，所以后面出任何错都只记一行日志。返回 (给日志看的一句话, 出错说明或 None)"""
     mod = _rewards()
     if mod is None:
         return "未记录（rewards.py 加载失败，见下）", "开箱记录模块 rewards.py 加载失败，这一箱没有记下内容"
     text, err, _ = mod.record_opening(cdp, side, api=api, popup=popup, ts=ts)
+    if bag is not None:
+        try:
+            mod.save_bag(bag, time.time())       # 先存快照再刷新战报，战报里才是最新的背包
+        except Exception as e:
+            log(f"背包快照没存上（不影响开箱）：{e!r}")
     if err is None:
         try:
             import report
@@ -437,7 +444,8 @@ def open_one(cdp, side):
       noop    页面正常、登录正常，点了却没开（网络超时等）——只有这种才进退避阶梯
 
     等待的这十几秒里顺手收集"这一箱开了什么"（页面自己发出的开箱请求的响应 + 奖励弹窗），
-    开成之后记进本地文件。收集不到不影响开箱，只是这一箱记成"未识别" """
+    开成之后记进本地文件；页面开箱后自己刷新背包的响应也顺手收下来，存成战报里「收集与合成」
+    用的背包快照。收集不到不影响开箱，只是这一箱记成"未识别" """
     before = read_state(cdp) or {}
     note = ""
     capture = None
@@ -489,14 +497,29 @@ def open_one(cdp, side):
                                      and after["balance"] < before["balance"])
                     ts_moved = (after.get(f"{side}ReadyAt") != before.get(f"{side}ReadyAt")
                                 and after.get(f"{side}ReadyAt") is not None)
-                    if consume_moved or ts_moved:
+                    # 只记第一次确认的时刻：每次核对都会再看到"余额动了"，要是回回都刷新，
+                    # 下面的"最多再等 3 秒"就永远等不到头，会把 12 秒等满，记下的开箱时刻也晚好几秒
+                    if (consume_moved or ts_moved) and found_tick is None:
                         found_tick, found_at = tick, time.time()
                 # 确认开成之后：弹窗和接口响应都到手了就走；还差一样就再等一小会儿（最多 3 秒）
                 if found_tick is not None and ((popup is not None and api is not None)
                                               or tick - found_tick >= int(POPUP_GRACE_SEC / OPEN_POLL_SEC)):
                     break
             if found_tick is not None:
-                text, err = _record_opening(cdp, side, api, popup, found_at)
+                # 开箱已经完成。页面会紧接着自己刷新一次背包：再多等最多 2 秒把那条响应收下来，
+                # 战报的「收集与合成」靠它。等多久都不影响开箱，也不改变下一箱的时间
+                bag = None
+                if capture is not None:
+                    try:
+                        for _ in range(int(BAG_WAIT_SEC / OPEN_POLL_SEC)):
+                            if capture.bag is not None:
+                                break
+                            time.sleep(OPEN_POLL_SEC)
+                            capture.poll()
+                        bag = capture.bag
+                    except Exception:
+                        bag = None
+                text, err = _record_opening(cdp, side, api, popup, found_at, bag=bag)
                 if err:
                     log(err)
                 # "下次可开"按本地冷却估算。页面里的 *_treasure_chest 字段不能用：

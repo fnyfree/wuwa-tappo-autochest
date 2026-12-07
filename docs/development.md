@@ -5,6 +5,8 @@
 - [架构一览](#架构一览)
 - [守护是怎么工作的](#守护是怎么工作的)
 - [爆率统计与去敏导出](#爆率统计与去敏导出)
+- [收集与合成：背包快照](#收集与合成背包快照)
+- [社区总概率：客户端与服务端](#社区总概率客户端与服务端)
 - [CDP 客户端](#cdp-客户端)
 - [脚本与系统改动](#脚本与系统改动)
 - [几个硬约定](#几个硬约定)
@@ -15,27 +17,30 @@
 ## 架构一览
 
 ```text
-  登录 Windows ──▶ 计划任务 WuwaTappoAutoChest ──▶ pythonw tappo_autochest.py（守护）
+  登录 Windows ──▶ 计划任务 WuwaTappoAutoChest ──▶ pythonw tappo_autochest.py（守护）   ← 守护从不联网
                                                         │
   tappo.py（CLI，双击的 .bat 也调用它）                  │ Chrome DevTools 协议
     ├─ install / uninstall  ──▶ 注册表值 + 计划任务       │ ws://127.0.0.1:9223
     ├─ start / stop / restart ─▶ scripts\daemon.ps1     ▼
     ├─ status / log / stats / report / export   WuwaTappo（Tauri + WebView2）
-    └─ update ──▶ scripts\apply_update*.ps1     宠物页面 http://tauri.localhost/#/
-                                                    │
-                              每次开箱 ─▶ rewards.py（记下开了什么）─▶ report.py（战报网页）
+    ├─ submit / community ──▶ community.py ── HTTPS ──▶ 宠物页面 http://tauri.localhost/#/
+    └─ update ──▶ scripts\apply_update*.ps1     │
+                                    server/tappo-odds（云函数，只在用户主动提交时才被连）
+                              每次开箱 ─▶ rewards.py（记下开了什么 + 背包快照）─▶ report.py（战报网页）
                                                                           │
                                     odds.py（纯计算：占比、置信区间、去敏导出、合并时的校验）
 ```
 
 | 文件 | 职责 |
 |---|---|
-| `tappo_autochest.py` | 守护本体。排程、开箱、攒字元、失败处理、单实例锁、看门狗。**只做和桌宠页面有关的事**，不碰注册表和计划任务 |
+| `tappo_autochest.py` | 守护本体。排程、开箱、攒字元、失败处理、单实例锁、看门狗。**只做和桌宠页面有关的事**，不碰注册表和计划任务，不联网 |
 | `cdp.py` | DevTools 协议客户端：找一个可用的回环地址、从调试端口上的多个页面里挑出宠物页、收发命令。自带一个标准库 WebSocket 实现 |
-| `rewards.py` | 开箱奖励：点击前后收集页面自己发出的那条开箱请求的响应（调试连接的 Network 域只在那一小段里开着）和奖励弹窗，查出物品中文名，把每次开箱追加到 `tappo_history.jsonl`，物品信息记在 `tappo_items.json` |
-| `report.py` | 开箱战报：把开箱记录、物品表和日志里的数量汇成一张离线网页 `tappo_report.html`。守护每次开箱后刷新它（文件已存在才刷新） |
-| `odds.py` | 爆率统计：小计、Wilson 置信区间、去敏导出的构造、合并多份导出时的校验与相加。**纯计算**：不读文件、不联网、自己不写任何东西（贡献者编号是让 `rewards.save_registry` 写的） |
+| `rewards.py` | 开箱奖励：点击前后收集页面自己发出的那条开箱请求的响应（调试连接的 Network 域只在那一小段里开着）和奖励弹窗，查出物品中文名，把每次开箱追加到 `tappo_history.jsonl`，物品信息记在 `tappo_items.json`；开箱后把页面自己刷新背包的那条响应存成 `tappo_bag.json` |
+| `report.py` | 开箱战报：把开箱记录、物品表、背包快照和日志里的数量汇成一张离线网页 `tappo_report.html`。守护每次开箱后刷新它（文件已存在才刷新） |
+| `odds.py` | 爆率统计：小计、Wilson 置信区间、去敏导出的构造、合并多份导出时的校验与相加、对"合并后的汇总"的校验。**纯计算**：不读文件、不联网、自己不写任何东西（贡献者编号是让 `rewards.save_registry` 写的） |
+| `community.py` | 社区总概率的客户端：`submit()` 把去敏导出 POST 到服务器，`fetch_totals()` 取回汇总。**整个工具里只有它联网**，而且只有 `tappo.py submit / community` 会用到它。只用标准库 |
 | `tappo.py` | 命令行入口。读系统现状（只读）、写/删兼容性标志（它唯一自己写注册表的地方）、调用 `scripts/` |
+| `server/tappo-odds/` | 社区总概率的服务端：腾讯云开发 CloudBase 上的一枚 Event 云函数，挂在 HTTP 访问服务上。不在本机运行，也不属于"零第三方依赖"的范围（它依赖 `@cloudbase/node-sdk`，部署时在云端安装）。`rules.js` 是 `odds.py` 校验与合并部分的 JS 版，有对拍测试 |
 | `scripts/common.ps1` | 找 `pythonw.exe`、找 `WuwaTappo.exe`、找/停本目录的守护 |
 | `scripts/daemon.ps1` | 计划任务的注册/删除、守护的启停。守护能通过任务启动就通过任务（这样任务计划的"失败自动重启"才管得到它） |
 | `scripts/start_tappo.ps1` | 带调试端口启动 Tappo。先检查兼容性标志，没有就拒绝（否则会弹 UAC 且带不上端口） |
@@ -81,6 +86,7 @@
 | 攒字元 | store 的方法 `incrementLocalClickCount()` |
 | 奖励弹窗（战报用） | `.chest-reward-popup`：class 上的 `chest-reward-popup--<稀有度>` 和 `chest-reward-popup--<类型>`；`img.prize-image` 的 `src`（物品图片）；`.chest-reward-popup__label`（"新角色！/ 新配件！/ 新表情！/ 重复收集物"，带 `--new-type` 修饰符的是新增）。弹窗只停留约 2.5 秒 |
 | 开箱接口（战报用） | 页面点击后自己请求 `api/frontend/chests/open`，响应 `data` 里的 `asset_name`（如 `role_1502_1001.png`、`accessory_1000.png`、`emote_1102_angry.png`）、`asset_type`、`asset_id`、`rarity_type` |
+| 背包列表接口（战报用） | 开箱后页面自己请求 `api/frontend/bags/list`（连着两次，约 160 KB），响应 `data` 是数组，每项的 `asset_name`、`asset_type`、`rarity`（大小写不统一：`common` / `Uncommon` / `Rare`）、`quantity`（持有件数，列表里只有 > 0 的）。只取回正文，不替页面发请求 |
 | 物品名称词典（战报用） | `localStorage['appearance_dict_assets_host_v1']` 是资源服务器地址；`<地址>/app/json-host/dict_host.json` 里的 `url.zh` 是中文词典（`character` / `series` / `accessory` / `emote` 四个分节） |
 
 - 字元余额 = `total_click_count − total_click_consume`，和界面显示一致；有效余额再叠加尚未入账的 `localClickCount`。
@@ -88,7 +94,9 @@
   可再开时间一律按"本地上次开箱时刻 + 30 分钟"估算。
 - 开箱动作是 `button.click()`，走的是页面自己的处理链（登录校验 → 后端接口 → 扣字元 → 奖励弹窗）。
 - 背包列表、图鉴、名称词典都在宠物组件 `<script setup>` 的闭包里：生产构建没有 `setupState`，`app._instance` 也是空的，
-  从页面外面**读不到**。所以战报只用两样东西——DOM（弹窗）和网络响应（开箱接口），词典则让页面自己去读。
+  从页面外面**读不到**。所以战报只用两样东西——DOM（弹窗）和网络响应（开箱接口、背包列表接口），词典则让页面自己去读。
+- 合成的规则（每件留 1 件、升阶 10 件、平阶 5 件、材料同类型同稀有度）取自前端 `MainPanelExchangeTab` 那一段
+  （`Math.max(0, quantity - 1)`、`Es = 10`、`Pc = 5`）；图鉴里每个类型的最高稀有度也从那里来，但图鉴列表我们拿不到。
 
 ### 开箱与失败处理
 
@@ -103,10 +111,14 @@
 
 "掉登录"要连续 3 轮（约 45 秒）读不到登录态才判定，避免页面启动初期误报。
 
+核对确认开箱之后，弹窗和接口响应都到手了就立刻返回；还差一样就再等一小会儿（最多 3 秒，`POPUP_GRACE_SEC`）。
+**确认的时刻只记第一次**：每 2 秒一次的核对回回都会看到"余额动了"，要是每次都刷新这个时刻，"最多再等 3 秒"
+就永远等不到头，会把 12 秒等满，记下的开箱时刻（下一箱排程的基线）也晚好几秒。
+
 ### 开箱内容是怎么记下来的
 
-`open_one()` 点击之后的那十几秒，每 0.4 秒读一次页面（核对话记录还是每 2 秒一次）。多出来的这些次读取是为了
-"顺手"收集这一箱开了什么，三样东西都是只读的：
+`open_one()` 点击之后的那十几秒，每 0.4 秒读一次页面（核对开箱记录还是每 2 秒一次）。多出来的这些次读取是为了
+"顺手"收集这一箱开了什么，四样东西都是只读的：
 
 1. **开箱接口的响应**（权威来源）。点击之前先 `Network.enable`，页面的 `chests/open` 请求落地后用
    `Network.getResponseBody` 取回正文，只留 `asset_name / asset_type / asset_id / rarity_type / click_consume`
@@ -117,10 +129,30 @@
    让页面自己 `fetch` 一份回来（页面启动时本来就读它），每个守护进程只读一次，失败一小时内不再试。
    名称的拼法照搬页面的 `resolve*DisplayName`：直接命中就用；角色是"角色名・系列名"，配件按编号查，
    表情是"角色名・表情名"。
+4. **背包列表的响应**：见下一节。
 
 接口和弹窗各自可能拿不到（网络慢、页面改版），所以物品键以接口为准；只有弹窗时按图片路径记成 `img:…` 的临时条目，
 等哪次同时拿到接口字段，再并进正式条目（`tappo_items.json` 里的 `alias` 是图片路径 → 物品键的对照，旧记录靠它归位）。
 任何一步出错都只写一行日志：**开箱已经完成，记录只是附带品**。`rewards.py` 是用到时才导入的，它坏了守护照常开箱。
+
+### 收集与合成：背包快照
+
+页面每开完一箱，会自己请求两次 `api/frontend/bags/list` 刷新背包（开箱后 1 秒内）。`OpenCapture` 本来就在这几秒里
+开着 Network 域等开箱接口的响应，顺手把这两条也认出来（`requestId` 上带着"开箱 / 背包"的标记），正文落地后取回、
+解析，留最后拿到的那个存进 `capture.bag`。没有为它多发任何请求。
+
+- **时序**：确认开箱之后，弹窗和接口响应都到手了本来就该返回；这时如果背包的响应还没到，再多等最多 2 秒
+  （`BAG_WAIT_SEC`，每 0.4 秒看一次）。开箱已经完成，等多久都不影响开箱，也不改变下一箱的时间。
+- **顺序**：`_record_opening()` 里先 `rewards.save_bag()`，再 `report.refresh_if_exists()`——战报刷新时读到的
+  才是这一箱之后的背包。存不上只记一行日志。
+- **存什么**：`parse_bag_response()` 只留每件的 `key / type / rarity / quantity`（类型别名归一、稀有度小写），
+  件数不大于 0 的、类型不认识的一律丢掉；`save_bag()` 写 `{"v": 1, "ts": …, "items": {物品键: {type, rarity, quantity}}}`，
+  先写 `.tmp` 再替换。`load_bag()` 读的时候再规范化一遍，坏文件返回 `None`（战报只是少了这一栏）。
+- **快照只在本机**：它是整个背包的清单，所以不进 `export`，`submit` 也不发它，并且和别的运行数据一样不入库。
+- **合成规则**（`report.bag_summary()`）：每件收集物留 1 件，多出来的（`quantity − 1`）才能当材料；
+  材料必须同类型、同稀有度；升阶每 10 件、平阶每 5 件。所以"可合成次数"按（类型, 稀有度）归堆后做整除。
+  图鉴里每个类型的最高稀有度不能升阶，而图鉴列表拿不到，所以每一档都算了，页面上注明了这一点。
+- **口径**：快照是"上一次自动开箱那一刻"的背包，不是实时的。
 
 ### 爆率统计与去敏导出
 
@@ -147,12 +179,52 @@
 
 1. `check_export()`：顶层键必须恰好是那 11 个；各块只认约定的键和非负整数（`type(x) is int`，布尔值不行）；
    每一块的箱数合计必须等于 `recorded`；新增 + 重复不能超过 `recorded`；导出日期不早于功能上线的那天
-   （`FIRST_DAY`）、不在未来；箱数不超过 `MAX_COUNT`；月份不早于 `FIRST_MONTH`、不晚于导出当月（`unknown` 除外）。
+   （`FIRST_DAY`）、不在未来；箱数不超过 `MAX_COUNT`；**箱数还不能超过物理上限**——每天最多 `MAX_PER_DAY`（96）箱，
+   从 `FIRST_DAY` 到导出那天一共几天就乘几（接口是匿名的，这一条挡住"一天开出一万箱"那种编出来的数据）；
+   月份不早于 `FIRST_MONTH`、不晚于导出当月（`unknown` 除外）。
    不合格时返回原因，原因里只说哪一块不对，不回显文件里的内容（免得拿终端转义序列捣乱）。
 2. `pick_latest()`：同一个 `contributor` 只留 `(generated, recorded)` 最大的那份。
 3. `sum_exports()`：逐项相加，结果的结构和 `tally()` 一样，另加 `contributors`。
 
+`check_merged()` 是反方向的同一件事：校验一份**合并后的汇总**（结构同 `sum_exports()` 的结果）。
+它用在服务器回给客户端的数字上——服务器发来的东西同样不可信，结构不对就不显示。
+
 工具把每一份文件的处理结果逐行打印出来，是为了让汇总可以被核对：数字本身验证不了真假，谁都能手写一份 JSON。
+
+### 社区总概率：客户端与服务端
+
+`merge_stats.py` 是"大家把文件交到 Issue 里、维护者在本机合并"。社区服务器把它自动化：
+`python tappo.py submit` 把导出 POST 到服务器，服务器用同一套规则校验、按贡献者去重、合并，任何人 `python tappo.py community` 都能看到结果。
+**这是整个工具里唯一联网的地方，只在这两个命令被运行时发生**；守护从不联网。
+
+| 部分 | 文件 | 说明 |
+|---|---|---|
+| 客户端 | `community.py` | `check_url()`：地址必须是 `https`（只有回环地址可以是 `http`，给本地试运行和测试用），不能带用户名密码、查询串、`#`。`submit()`：先在本地过一遍 `odds.check_export()`，发出去的是校验后的那份；`fetch_totals()`：GET。回复一律先过 `check_reply()`（只认 `ok` 和 `merged`，`merged` 交给 `odds.check_merged`）。连接器不跟随重定向（数据只发给填写的那个地址），回环地址不走系统代理 |
+| 命令 | `tappo.py` 的 `submit` / `community` | 地址来源：`--to` > 本目录 `community.json` 里的 `url` > `community.DEFAULT_URL`。`submit` 先把要发的 JSON 原样打印出来、写明"服务器看得到 IP 和提交时间"，回车确认后才发；`--dry-run` 只显示；`--yes` 不问 |
+| 服务端 | `server/tappo-odds/rules.js` | `checkExport / isNewerOrEqual / pickLatest / sumExports`，和 `odds.py` 一一对应（纯函数，不碰 SDK） |
+| 服务端 | `server/tappo-odds/index.js` | HTTP 接口（`exports.main`）和数据库存取。`makeStore()` 把"集合不存在就建一个再重来一次"包在读写外头；`openDb()` 才 require `@cloudbase/node-sdk`，所以本地测试不需要它 |
+
+**协议**（路径 `/tappo-odds`，请求和回复都是 JSON）：
+
+- `GET` → `{"ok": true, "merged": {contributors, total, unidentified, rarity, type, side, new, duplicate, month}}`
+- `POST`，正文 = 一份导出 → `{"ok": true, "stored": true|false, "merged": …}`。`stored` 为 `false` 表示服务器上
+  已有这个人更新的一份，这一份没覆盖。校验不过 → `400 {"ok": false, "reason": "…"}`；正文超过 64 KB → `413`
+- `DELETE ?contributor=<编号>`，请求头 `x-admin-key`：管理用，删掉某一位的数据。没设环境变量 `ADMIN_KEY` 时永远是 403
+
+**威胁模型与取舍**（改动这部分之前先读一遍）：
+
+- 交上来的导出、服务器回给客户端的汇总，两头都当**不可信输入**。两边的校验都只认白名单里的键和非负整数，
+  多出来的键一律不要——这样夹带的昵称之类的东西不会被存下，也不会在合并后被原样发布出去。
+- 客户端不把服务器发来的文字原样打到终端上：出错原因会过一遍 `clean_text()`（去掉控制字符、限长）；
+  汇总里的数字是本机按整数重新算的。
+- 匿名接口挡不住"认真地编数据"：物理上限只挡得住最离谱的，一个人也可以换着编号提交很多份。
+  这里没有做鉴权、限流或验证码——那是另一档复杂度，也和"不收集任何身份信息"冲突。数字的可信度靠样本量稀释，
+  所以页面上永远带着置信区间。
+- 服务器**不存** IP、请求头、UA。云平台自己的访问日志我们管不了。存的是导出里那 11 个字段加收到的那一天（`received`，
+  只为维护时好认）。
+- 同一个人的两次提交几乎同时到达时，"读旧的 → 比较 → 整份替换"不是原子的，后写的那份可能是旧的。
+  没有用事务：这个窗口只有一次双击那么大，而且这个人下次提交就会纠正。
+- 日志里不打印提交内容，只打印错误码和状态。
 
 ### 攒字元
 
@@ -193,28 +265,32 @@
 
 | 文件 | 写操作 |
 |---|---|
-| `tappo.py` | `install`：写 `HKCU\…\AppCompatFlags\Layers` 下 `WuwaTappo.exe` 的值；`uninstall`：删它。`config set/unset`：写本目录的 `config.json`。`export`：写本目录的 `tappo_export.json`（先写 `.tmp` 再替换），第一次导出时把贡献者编号记进 `tappo_items.json` |
+| `tappo.py` | `install`：写 `HKCU\…\AppCompatFlags\Layers` 下 `WuwaTappo.exe` 的值；`uninstall`：删它。`config set/unset`：写本目录的 `config.json`。`export`：写本目录的 `tappo_export.json`（先写 `.tmp` 再替换），第一次导出时把贡献者编号记进 `tappo_items.json`。`submit` / `community`：**联网**（见[社区总概率](#社区总概率客户端与服务端)），自己不写文件 |
 | `scripts/daemon.ps1` | `register`：注册/改写计划任务；`remove`：删除计划任务；各动作都会结束本目录启动的守护进程 |
 | `scripts/start_tappo.ps1` | 启动 WuwaTappo 进程（并在自己的进程环境里设一个环境变量） |
 | `scripts/apply_update.ps1` 及 `_elevated` | 结束守护、WuwaTappo、更新安装器进程；运行已下载的官方安装包；写本目录的 `tappo_update.log` |
-| `tappo_autochest.py` | 只写本目录的日志和状态文件；会启动/结束 WuwaTappo 和卡死的旧安装器。开箱后调用下面两个模块记录奖励、刷新战报 |
-| `rewards.py` | 追加本目录的 `tappo_history.jsonl`，改写本目录的 `tappo_items.json`（先写 `.tmp` 再替换）；点击宝箱前打开调试连接的 Network 域、取回页面自己那条开箱请求的响应、开箱结束后关掉；让页面 `fetch` 它自己资源服务器上的公开词典 |
-| `report.py` | 只写本目录的 `tappo_report.html`（先写 `.tmp` 再替换） |
+| `tappo_autochest.py` | 只写本目录的日志和状态文件；会启动/结束 WuwaTappo 和卡死的旧安装器。开箱后调用下面几个模块记录奖励、存背包快照、刷新战报。**不联网** |
+| `rewards.py` | 追加本目录的 `tappo_history.jsonl`，改写本目录的 `tappo_items.json` 和 `tappo_bag.json`（先写 `.tmp` 再替换）；点击宝箱前打开调试连接的 Network 域、取回页面自己那条开箱请求和背包列表请求的响应、开箱结束后关掉；让页面 `fetch` 它自己资源服务器上的公开词典。自己不联网 |
+| `report.py` | 只写本目录的 `tappo_report.html`（先写 `.tmp` 再替换）；读 `tappo_bag.json`。不联网 |
 | `odds.py` | 自己不写任何东西（`ensure_contributor` 是调用 `rewards.save_registry` 写物品表）。不联网 |
+| `community.py` | **只有它联网**：`submit` 向服务器 POST 一份去敏导出，`fetch_totals` GET 汇总。自己不写文件 |
 | `tools/merge_stats.py` | 只写命令行里用 `--out` / `--md` 指定的两个文件（不给就不写）。不联网 |
-| `scripts/common.ps1`、`tools/scan_bundle.py`、`tests/*` | 无（`tests/test_scripts.py` 只写临时任务名、临时注册表键和临时目录，结束时清理） |
+| `server/tappo-odds/*` | 不在本机运行（部署在云上）。在本机只被测试调用，数据库换成内存版，只监听 `127.0.0.1` |
+| `scripts/common.ps1`、`tools/scan_bundle.py`、`tests/*` | 无（`tests/test_scripts.py` 只写临时任务名、临时注册表键和临时目录，结束时清理；`tests/test_server.py` 只连本机回环地址上自己起的临时服务） |
 
 想自己核对一遍，在仓库里搜这些词就够了：`winreg`、`SetValueEx`、`DeleteValue`、`Register-ScheduledTask`、
 `Unregister-ScheduledTask`、`Start-ScheduledTask`、`Stop-ScheduledTask`、`Stop-Process`、`taskkill`、`Start-Process`、`set_compat_flag`、
-`Network.enable`、`getResponseBody`、`fetch(`。
+`Network.enable`、`getResponseBody`、`fetch(`、`urlopen`、`build_opener`、`.open(`。
+最后三个只应出现在 `community.py` 里。
 
 ## 几个硬约定
 
 1. **`.bat` / `.ps1` 必须是纯 ASCII**。cmd 和 Windows PowerShell 5.1 都把无 BOM 的脚本按系统 ANSI 代码页
    （中文系统是 GBK）解析，含中文的 UTF-8 脚本会乱码中断或报"缺少右大括号"后静默失败。
    所以脚本里的提示文字一律用英文，中文说明写在 README 里。Python 文件没有这个限制。
-2. **零第三方依赖**。不引入需要 `pip install` 的包，守护和测试都只用标准库
-   （`tests/test_cdp.py` 的对照测试是例外：机器上有 `websockets` 才跑，没有就跳过）。
+2. **零第三方依赖**。本工具（守护、命令行、测试）只用标准库，不引入需要 `pip install` 的包。
+   （`tests/test_cdp.py` 的对照测试是例外：机器上有 `websockets` 才跑，没有就跳过。`server/tappo-odds/` 是另一回事：
+   它跑在云上、跑在 Node.js 里，依赖在部署时由云端安装；本机的测试不装它也能跑，没装 Node.js 就跳过那几项。）
 3. **不模拟键盘鼠标**。所有操作都通过调试协议在页面内完成，不占前台、不影响用户正在做的事。
 4. **守护的子进程一律加 `CREATE_NO_WINDOW`**。守护跑在 `pythonw` 下没有控制台，否则每调一次
    `tasklist` / `powershell` 都会闪一个黑窗。同理，解析 `tasklist` 的输出按字节比较，不依赖编码。
@@ -224,10 +300,17 @@
 7. **对系统的改动只限上面那两处**。要新增任何系统级改动，先更新 README 的清单，再动代码。
 8. **改了守护的失败/退避/排程逻辑，先跑 `python tests/test_failure_policy.py`**；重启守护用
    `python tappo.py restart`，不要直接起 `pythonw`。
-9. **开箱记录和战报是"顺手"的功能**。它们出的任何错都只能记一行日志：不能让开箱失败，也不能让开箱变慢
-   （读词典失败一小时内不再试，Network 域只在开箱的那几秒开着）。测试里它们只往临时目录写。
+9. **开箱记录、背包快照和战报是"顺手"的功能**。它们出的任何错都只能记一行日志：不能让开箱失败，也不能让开箱变慢
+   （读词典失败一小时内不再试，Network 域只在开箱的那几秒开着；等背包响应的那最多 2 秒排在开箱完成之后）。
+   测试里它们只往临时目录写。
 10. **去敏导出的内容只能按白名单构造**。要加一个字段，先想清楚它会不会把一份数据和某个人对上，
     再同时改 `odds.EXPORT_KEYS`、`check_export()` 和 `tests/test_odds.py` 里的 E2 / V2 两组检查。
+    背包快照（`tappo_bag.json`）永远不进导出：它是整个背包的清单。
+11. **联网只能发生在用户主动运行的命令里**。守护和测试都不连外网（测试只连 `127.0.0.1` 上自己起的临时服务）。
+    要新增联网的功能，先更新 README 里"网络"那一段，再动代码；新功能得像 `submit` 一样，发什么、
+    服务器能看到什么，先摆出来、问一句。
+12. **导出的格式或校验规则改了，三处要一起改**：`odds.py`、`server/tappo-odds/rules.js`，还有两边各自的对拍用例
+    （`tests/test_server.py` 的 P 系列会让 Python 和 JS 对同一批数据各算一遍，逐份比对收 / 拒、原因和合并结果）。
 
 ## 测试
 
@@ -238,15 +321,18 @@ python tests/run_all.py
 | 文件 | 测什么 | 怎么做到不碰真实环境 |
 |---|---|---|
 | `test_cdp.py` | 帧编解码向量、握手请求格式、超时后连接不作废、半帧不错位、分片重组、回应 ping、Closing 握手、事件缓冲、从多个页面里选宠物页 | 用假 socket 按脚本吐字节，不走网络。对照测试在回环地址上临时起一个服务端 |
-| `test_report.py` | 奖励字段的整理、物品中文名的拼法、词典读取失败后的重试节流、本地记录文件（坏文件、写不了）、开箱接口响应的收集、战报的汇总/转义/折叠/日志计数、爆率统计那一节 | 假连接按脚本给事件和响应正文；记录、物品表、网页、日志样本全在临时目录，并核对项目目录一个文件都没变 |
-| `test_odds.py` | 置信区间（和独立算法逐个端点对照）、已知分布的抽样核对、小计的每一块、导出里到底有什么、逐类拒收、去重、命令行工具 | 纯计算 + 临时目录；贡献者编号、合并输出都写临时目录；命令行工具另起进程跑在临时目录上 |
-| `test_failure_policy.py` | 守护对各类失败的处理、开箱记录（T22~T28：没收集到、只有一边、连接抖动、奖励模块坏了、文件写不了）、配置校验、单实例锁（含跨进程、持锁进程被杀）、拉起失败的日志、跟随退出的判断顺序 | `FakeCDP` 按表达式分派；日志、状态文件、记录文件指向临时目录；锁用测试专用的名字 |
-| `test_scripts.py` | 真的走一遍：计划任务注册/启动/停止/重启/删除、兼容性标志写/删、`config` 命令、`report` 命令、`export` 命令、`.bat` 分发器 | **临时任务名**、**临时注册表键**、**临时目录**。目录里的"守护"是真实源码，只是入口换成睡眠。结束时清理，并核对真实的任务和标志前后完全一致 |
+| `test_report.py` | 奖励字段的整理、物品中文名的拼法、词典读取失败后的重试节流、本地记录文件（坏文件、写不了）、开箱接口响应的收集、背包列表响应的解析与快照的存取、战报的汇总/转义/折叠/日志计数、爆率统计和收集与合成两节 | 假连接按脚本给事件和响应正文；记录、物品表、快照、网页、日志样本全在临时目录，并核对项目目录一个文件都没变 |
+| `test_odds.py` | 置信区间（和独立算法逐个端点对照）、已知分布的抽样核对、小计的每一块、导出里到底有什么、逐类拒收（含物理上限）、去重、命令行工具 | 纯计算 + 临时目录；贡献者编号、合并输出都写临时目录；命令行工具另起进程跑在临时目录上 |
+| `test_failure_policy.py` | 守护对各类失败的处理、开箱记录与背包快照（T22~T29：没收集到、只有一边、连接抖动、奖励模块坏了、文件写不了、背包响应早到 / 晚到 / 不来 / 取不回 / 存不下、确认时刻只记第一次）、配置校验、单实例锁（含跨进程、持锁进程被杀）、拉起失败的日志、跟随退出的判断顺序 | `FakeCDP` 按表达式分派；日志、状态文件、记录文件指向临时目录；锁用测试专用的名字 |
+| `test_server.py` | 服务端的本地测试（调 `node server/tappo-odds/test/run.js`）；对拍：十几份合格的和六百多份改坏的导出，Python 的 `check_export / merge_exports` 和服务端的 `rules.js` 逐份比对；客户端的地址检查、各种出错的措辞、不跟随重定向；在本机回环地址上把服务端跑起来，`submit` → 服务器 → `community` 真的走一遍，`tappo.py submit` 的确认流程也走一遍 | 数据库换成内存版；只连 `127.0.0.1` 上测试自己起的临时服务（设了 `NO_PROXY`，系统代理不插手）；`submit` 用的是临时目录里的合成记录，真实的记录和物品表不碰。没装 Node.js 就跳过要起服务端的几项 |
+| `test_scripts.py` | 真的走一遍：计划任务注册/启动/停止/重启/删除、兼容性标志写/删、`config` 命令、`report` 命令、`export` 命令、`submit --dry-run`、`.bat` 分发器 | **临时任务名**、**临时注册表键**、**临时目录**。目录里的"守护"是真实源码，只是入口换成睡眠。结束时清理，并核对真实的任务和标志前后完全一致 |
 
 `test_scripts.py` 需要装了 WuwaTappo 才会跑安装/卸载那几项；没装会跳过它们。它不会在测试里拉起 Tappo。
 每个测试文件跑完都会删掉自己的临时目录，不在 `%TEMP%` 里留东西（新增测试文件时记得照做）。
 
 想手动连一次真实页面看客户端是否正常：`python tests/test_cdp.py --live`（只读探测，会打印延迟）。
+想在本机试服务端：`node server/tappo-odds/test/serve.js 8787`（内存数据库，只监听 `127.0.0.1`），
+然后 `python tappo.py community --to http://127.0.0.1:8787/tappo-odds`。
 
 ## Tappo 更新后的适配流程
 
@@ -296,3 +382,21 @@ python tests/run_all.py
   大到 10^400 的整数是合法 JSON，带进浮点运算会 `OverflowError`。所以校验时先卡合理范围，再计算。
 - **Git Bash 的 `/tmp` 和原生 Python 看到的不是同一个目录**：`> /tmp/x.json` 之后 Python 打不开它。
   要在 shell 和 Python 之间传文件，用 `$TEMP`，或者干脆用 `subprocess` 取输出。
+- **确认开箱的时刻只能记第一次**（1.2.0 及之前有这个毛病）：核对每 2 秒一次，回回都看到"余额动了"。
+  每次都刷新确认时刻的话，"最多再等 3 秒"就永远等不到头，实际是把 12 秒等满，排程基线也晚了好几秒。
+  只有弹窗或接口响应缺了的时候才暴露得出来，所以一直没发现。
+- **Python 和 JS 读同一个 JSON，读出来的不一定一样**：`1.0` 在 Python 里是小数（校验拒收），JS 里就是整数 `1`；
+  `1e400` 在 Python 里是整数，在 JS 里是 `Infinity`。对拍用例要绕开这两种写法，并把它们记成"两边都拒收、措辞可以不同"。
+  `\w` 也不一样：Python 的认 Unicode，JS 的默认只认 ASCII，所以 JS 那边写成了 `[\p{L}\p{N}_]`。
+- **JSON 里可以夹带 `"__proto__"`、`"constructor"` 这样的键**：`JSON.parse` 会把它们当成普通的自有属性，
+  `Object.keys()` 看得到。只要键和值都走白名单，就不会出事；危险的是 `obj[key] += 1` 这种照着来路不明的键去写的代码。
+- **"建集合"失败不能一律吞掉**：只有"已经存在"那种失败可以当作成功，其余的（没权限之类）必须原样抛出，
+  否则下一次读写会拿一个更莫名其妙的角度失败。
+- **urllib 的 `ProxyHandler({})` 不会出现在 opener 的 `handlers` 里**（它一个 `*_open` 方法都没有，`build_opener`
+  压根不登记它），但效果是有的：默认的那个 `ProxyHandler` 被它顶掉了。要断言"不走代理"，看的是
+  "没有带代理的 ProxyHandler"，而不是"有一个空的"。回环地址要走这种连接器——有的机器上系统代理不放过 `127.0.0.1`。
+- **Windows 会复用 PID**：刚退出的进程的 PID 可能马上分给新进程。判断"换成新进程了没有"要按启动时刻，
+  不能按 PID（`tests/test_scripts.py` 的 S6c 偶发失败就是这么来的）。
+- **给 Node 的进程发终止信号要用 `terminate()`**（Windows 上就是 `TerminateProcess`）并在测试收尾时做；
+  用 `&` 起在 shell 里的调试服务器记得关——`node x.js` 在 Windows 上其实是两个进程（启动器 + 本体）。
+- **`http.server` 的假服务器和 `urllib` 都要防系统代理**：测试里设 `NO_PROXY=127.0.0.1,localhost`。
