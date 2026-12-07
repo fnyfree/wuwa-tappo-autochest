@@ -12,6 +12,8 @@
   - 字元余额：userInfo.total_click_count - total_click_consume（与界面显示一致）
   - 开箱动作：button.click() 触发页面自身的 Vue 处理链（登录校验→后端API→扣字元→奖励弹窗）
   - 开箱后服务器把下次就绪时间推后约 30 分钟
+  - 每开一箱，顺手记下开了什么（页面自己发出的开箱请求的响应 + 奖励弹窗），写进
+    tappo_history.jsonl；python tappo.py report 把它汇成一张战报网页（见 rewards.py / report.py）
 
 轮询节奏（按开箱时刻排程，其余时间不动宝箱）：
   - 某侧开箱后 → 静默，只做基础巡检（连接/登录态/攒字元，每 30 秒）
@@ -67,6 +69,12 @@ RESTART_COOLDOWN = 120  # 拉起应用失败后的冷却秒数
 # 网络类失败按阶梯 60→180→600 秒
 FAIL_BACKOFF_STEPS = (60, 180, 600)
 BACKOFF_RESET_SEC = 1800  # 某侧 30 分钟内没再失败，退避回到第一级
+# 点击之后多久看一次页面、最多看多久。看得勤是因为奖励弹窗只停留约 2.5 秒（开箱记录要靠它）；
+# 开箱记录本身还是每 2 秒核对一次，和以前一样
+OPEN_POLL_SEC = 0.4
+OPEN_WAIT_SEC = 12
+STATE_EVERY_TICKS = 5
+POPUP_GRACE_SEC = 3.0      # 已经确认开箱成功后，再等弹窗/开箱接口响应多久
 # pythonw 是无控制台进程，它调起的 tasklist/powershell 等控制台程序会各闪一个黑窗；
 # 重连循环里每 30 秒一弹，用户桌面会被闪屏——所有子进程一律加 CREATE_NO_WINDOW
 NO_WINDOW = subprocess.CREATE_NO_WINDOW
@@ -386,63 +394,131 @@ def read_state(cdp):
         return None
 
 
+def _rewards():
+    """开箱记录（rewards.py）。它是"顺手一记"的功能：模块本身有问题也不该拖累开箱，所以用到时才导入"""
+    try:
+        import rewards
+        return rewards
+    except Exception:
+        return None
+
+
+def _read_popup(cdp):
+    """读一眼奖励弹窗；读不到、模块有问题都返回 None"""
+    mod = _rewards()
+    try:
+        return mod.read_popup(cdp) if mod else None
+    except Exception:
+        return None
+
+
+def _record_opening(cdp, side, api, popup, ts):
+    """开箱成功后：把这一箱开了什么写进本地记录，并刷新战报网页（如果用户生成过）。
+    到这里开箱已经完成，所以后面出任何错都只记一行日志。返回 (给日志看的一句话, 出错说明或 None)"""
+    mod = _rewards()
+    if mod is None:
+        return "未记录（rewards.py 加载失败，见下）", "开箱记录模块 rewards.py 加载失败，这一箱没有记下内容"
+    text, err, _ = mod.record_opening(cdp, side, api=api, popup=popup, ts=ts)
+    if err is None:
+        try:
+            import report
+            report.refresh_if_exists()
+        except Exception as e:
+            log(f"刷新战报网页失败（不影响开箱）：{e!r}")
+    return text, err
+
+
 def open_one(cdp, side):
     """点击宝箱按钮并核对开箱记录（余额扣减/就绪时间戳变化）。
     没有记录就再点一次，最多 3 次。返回 (是否成功, 详情, 原因)，原因有四种：
       ok      开成了
       logout  点击后登录态没了（令牌过期，或页面正在重载）——不是点击的错，不能退避
       error   调试连接本身出异常——同上，重连后要立刻能开
-      noop    页面正常、登录正常，点了却没开（网络超时等）——只有这种才进退避阶梯"""
+      noop    页面正常、登录正常，点了却没开（网络超时等）——只有这种才进退避阶梯
+
+    等待的这十几秒里顺手收集"这一箱开了什么"（页面自己发出的开箱请求的响应 + 奖励弹窗），
+    开成之后记进本地文件。收集不到不影响开箱，只是这一箱记成"未识别" """
     before = read_state(cdp) or {}
     note = ""
-    for attempt in range(1, 4):
-        try:
-            clicked = cdp.eval(f"""
-              (() => {{
-                const btn = document.querySelector('.reward-anchor--{side} button.reward-btn');
-                if (!btn || btn.disabled) return 'no-button';
-                btn.click();
-                return 'clicked';
-              }})()
-            """)
-        except Exception as e:
-            return False, f"点击异常[{side}]（调试连接问题，不退避，稍后自动重试）: {e}", "error"
-        if clicked != "clicked":
-            # 按钮没了多半是上一次点击正在处理，交给下面的核对等待
-            note = f"按钮不存在或不可点({clicked})"
+    capture = None
+    try:
+        mod = _rewards()
+        if mod:
+            try:
+                capture = mod.OpenCapture(cdp)
+                capture.start()        # 要在点击之前打开 Network 域，才看得到页面自己发出的开箱请求
+            except Exception:
+                capture = None
+        for attempt in range(1, 4):
+            try:
+                clicked = cdp.eval(f"""
+                  (() => {{
+                    const btn = document.querySelector('.reward-anchor--{side} button.reward-btn');
+                    if (!btn || btn.disabled) return 'no-button';
+                    btn.click();
+                    return 'clicked';
+                  }})()
+                """)
+            except Exception as e:
+                return False, f"点击异常[{side}]（调试连接问题，不退避，稍后自动重试）: {e}", "error"
+            if clicked != "clicked":
+                # 按钮没了多半是上一次点击正在处理，交给下面的核对等待
+                note = f"按钮不存在或不可点({clicked})"
 
-        # 等最多 12 秒看有没有开箱记录
-        for _ in range(6):
-            time.sleep(2)
-            after = read_state(cdp) or {}
-            if not after.get("loggedIn"):
-                return False, (f"点击后登录态失效[{side}]（令牌过期掉登录，或页面正在重载）——"
-                               f"不退避；在桌宠上重新登录后守护立刻恢复"), "logout"
-            consume_moved = (after.get("balance") is not None and before.get("balance") is not None
-                             and after["balance"] < before["balance"])
-            ts_moved = (after.get(f"{side}ReadyAt") != before.get(f"{side}ReadyAt")
-                        and after.get(f"{side}ReadyAt") is not None)
-            if consume_moved or ts_moved:
-                reward_popup = cdp.eval(
-                    "(document.querySelector('.chest-reward-popup')||{}).outerHTML || ''"
-                ) or ""
-                now = time.time()
+            # 等最多 12 秒看有没有开箱记录（每 2 秒核对一次）。这期间每 0.4 秒读一次页面，
+            # 顺便看奖励弹窗（只停留约 2.5 秒）和开箱接口的响应
+            found_tick = found_at = None
+            after = api = popup = None
+            for tick in range(1, int(OPEN_WAIT_SEC / OPEN_POLL_SEC) + 1):
+                time.sleep(OPEN_POLL_SEC)
+                if popup is None or not popup.get("label"):
+                    snap = _read_popup(cdp)
+                    if snap and (snap.get("label") or popup is None):
+                        popup = snap            # 优先留带"新增/重复"标签的那一眼
+                if capture is not None:
+                    try:
+                        api = capture.poll() or api
+                    except Exception:
+                        pass
+                if tick % STATE_EVERY_TICKS == 0:
+                    after = read_state(cdp) or {}
+                    if not after.get("loggedIn"):
+                        return False, (f"点击后登录态失效[{side}]（令牌过期掉登录，或页面正在重载）——"
+                                       f"不退避；在桌宠上重新登录后守护立刻恢复"), "logout"
+                    consume_moved = (after.get("balance") is not None and before.get("balance") is not None
+                                     and after["balance"] < before["balance"])
+                    ts_moved = (after.get(f"{side}ReadyAt") != before.get(f"{side}ReadyAt")
+                                and after.get(f"{side}ReadyAt") is not None)
+                    if consume_moved or ts_moved:
+                        found_tick, found_at = tick, time.time()
+                # 确认开成之后：弹窗和接口响应都到手了就走；还差一样就再等一小会儿（最多 3 秒）
+                if found_tick is not None and ((popup is not None and api is not None)
+                                              or tick - found_tick >= int(POPUP_GRACE_SEC / OPEN_POLL_SEC)):
+                    break
+            if found_tick is not None:
+                text, err = _record_opening(cdp, side, api, popup, found_at)
+                if err:
+                    log(err)
                 # "下次可开"按本地冷却估算。页面里的 *_treasure_chest 字段不能用：
                 # 实测它不随每次开箱刷新，会停在旧值上
-                ready = now + CHEST_COOLDOWN_SEC
+                ready = found_at + CHEST_COOLDOWN_SEC
                 detail = (f"开箱成功[{side}] 字元 {before.get('balance')}→{after.get('balance')}，"
-                          f"约 {datetime.fromtimestamp(ready):%H:%M} 后可再开；"
+                          f"约 {datetime.fromtimestamp(ready):%H:%M} 后可再开；奖励：{text}；"
                           f"静默到 {datetime.fromtimestamp(ready - WATCH_LEAD_SEC):%H:%M:%S} "
                           f"再以15秒节奏盯下一箱")
-                if reward_popup:
-                    log(f"奖励弹窗已出现[{side}]（会自动播放动画）")
                 # 记录本次开箱时刻，作为下次盯箱窗口的排程基线
-                open_one.last_open[side] = now
+                open_one.last_open[side] = found_at
                 save_watch_state()
                 return True, detail, "ok"
-        note = f"第{attempt}次点击后12秒内未见开箱记录"
-        if attempt < 3:
-            log(f"宝箱[{side}] {note}，没有记录就再点一次…")
+            note = f"第{attempt}次点击后12秒内未见开箱记录"
+            if attempt < 3:
+                log(f"宝箱[{side}] {note}，没有记录就再点一次…")
+    finally:
+        if capture is not None:
+            try:
+                capture.stop()             # Network 域只在开箱的这一小段里开着
+            except Exception:
+                pass
     return False, (f"连续3次点击均未记录开箱[{side}]（点击前 balance={before.get('balance')}），"
                    f"多半是网络超时，稍后自动重试"), "noop"
 

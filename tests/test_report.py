@@ -1,0 +1,417 @@
+# -*- coding: utf-8 -*-
+"""开箱记录与战报的离线测试：奖励字段的整理、物品名称词典、本地记录文件、网页内容与转义。
+不连真实应用；记录文件、物品表、战报网页、日志样本全部指向临时目录，
+所以真实的 tappo_history.jsonl / tappo_items.json / tappo_report.html 一个字都不会被碰到。
+用法：python tests/test_report.py"""
+import base64
+import json
+import re
+import sys
+import tempfile
+import time
+from datetime import date, datetime
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import report
+import rewards
+
+ROOT = Path(__file__).resolve().parent.parent
+_tmp = Path(tempfile.mkdtemp(prefix="tappo_report_test_"))
+HIST, REG = _tmp / "history.jsonl", _tmp / "items.json"
+
+
+def listing():
+    return sorted((p.name, p.stat().st_size, p.stat().st_mtime_ns) for p in ROOT.iterdir())
+
+
+before_files = listing()
+results = []
+
+
+def check(name, cond):
+    results.append((name, bool(cond)))
+    print(("PASS  " if cond else "FAIL  ") + name)
+
+
+POPUP = {"src": "https://cdn.example/accessory_atlas/abc.png?v=1", "rarity": "rare", "type": "accessory",
+         "label": "重复收集物", "isNew": False}
+API = {"asset_name": "accessory_1000.png", "asset_type": "accessory", "rarity_type": "Rare", "asset_id": 9,
+       "click_consume": 1000}
+BODY = json.dumps({"code": 0, "message": "Success", "request_id": "req-1", "data": {
+    "asset_id": 602, "asset_name": "role_1502_1001.png", "asset_type": "character_skin",
+    "click_consume": 1000, "left_next_time": 1796619171879, "rarity_type": "common",
+    "right_next_time": 1796617966392}})
+
+
+def fake_dict():
+    d = rewards.Names()
+    d.sections = {"character": {"1102": "散华", "role_1507_1007.png": "城市午茶"},
+                  "series": {"1001": "经典"}, "accessory": {"1000": "阿布", "accessory_1003": "噼啪啪"},
+                  "emote": {"angry": "生气", "happy": "开心", "emote_angry.png": "阿布 · 生气"}}
+    return d
+
+
+# ============================ R. 奖励字段的整理 ============================
+p = rewards.parse_open_response(BODY)
+check("R1 开箱接口响应：只留奖励相关的五个字段，request_id、下次就绪时间等一律丢掉",
+      p == {"asset_name": "role_1502_1001.png", "asset_type": "character_skin", "asset_id": 602,
+            "rarity_type": "common", "click_consume": 1000})
+check("R1b 失败的响应（code 非 0 / data 为空 / 不是 JSON）都返回 None",
+      rewards.parse_open_response('{"code":10002,"message":"x","data":null}') is None
+      and rewards.parse_open_response('{"code":0,"data":{"asset_name":"a.png"}}') is None
+      and rewards.parse_open_response("nope") is None and rewards.parse_open_response(None) is None)
+a = rewards.normalize_api(rewards.parse_open_response(BODY))
+check("R2 接口字段规范化：类型别名归一、名字去掉 .png 并小写、键 = 类型:名字",
+      a == {"key": "character_skin:role_1502_1001", "type": "character_skin", "name": "role_1502_1001",
+            "rarity": "common", "id": 602}
+      and rewards.normalize_api({"asset_name": "AccessoRy_7.PNG", "asset_type": "accessory_atlas"})["key"]
+      == "accessory:accessory_7"
+      and rewards.normalize_api({"asset_name": "", "asset_type": "accessory"}) is None
+      and rewards.normalize_api("x") is None)
+pu = rewards.normalize_popup(POPUP)
+check("R3 弹窗快照规范化：图片地址拆出路径、类型/稀有度小写、有标签时 new 取标签的含义",
+      pu == {"path": "accessory_atlas/abc.png", "src": POPUP["src"], "type": "accessory", "rarity": "rare",
+             "new": False, "key": "img:accessory_atlas/abc.png"}
+      and rewards.normalize_popup({"src": "", "label": "新角色！", "isNew": True})["new"] is True
+      and rewards.normalize_popup({"src": "https://x/a.png"})["new"] is None
+      and rewards.normalize_popup({}) is None and rewards.normalize_popup(None) is None)
+check("R4 图片路径：去掉协议、域名、查询串，统一小写；非法地址不抛异常",
+      rewards.image_path("https://CDN.example/Emote_Atlas/E1.PNG?v=3#x") == "emote_atlas/e1.png"
+      and rewards.image_path("") == "" and rewards.image_path("http://[bad") == "")
+
+# ============================ R. 名称词典 ============================
+n = fake_dict()
+ok = (n.display_name("accessory", "accessory_1000.png") == "阿布"
+      and n.display_name("accessory_atlas", "accessory_1003") == "噼啪啪"
+      and n.display_name("character_skin", "role_1102_1001.png") == "散华・经典"
+      and n.display_name("character_skin", "role_1507_1007.png") == "城市午茶"
+      and n.display_name("emote", "emote_1102_angry.png") == "散华・生气"
+      and n.display_name("emote_atlas", "emote_angry.png") == "阿布 · 生气"
+      and n.display_name("accessory", "accessory_99999") == ""
+      and n.display_name("hat", "x") == "" and n.display_name("accessory", "") == ""
+      and rewards.Names().display_name("accessory", "accessory_1000") == "")
+check("R5 名称拼法与页面一致：直接命中 / 角色=角色名・系列名 / 配件按编号 / 表情=角色名・表情名；查不到给空串", ok)
+check("R5b 词典取值的三种写法（原样 / 带 .png / 不带 .png）和占位符清洗",
+      n.lookup("accessory", "1000") == "阿布" and n.lookup("emote", "angry") == "生气"
+      and n.lookup("emote", "emote_angry") == "阿布 · 生气" and n.lookup("series", "9999") == ""
+      and rewards._sanitize("{Cus:Ipt,12,34,PC=金} 挂件") == "金 挂件"
+      and rewards._sanitize("{Cus:Ipt,x}帽子") == "帽子" and rewards._sanitize(" null ") == ""
+      and rewards._sanitize("  ok  ") == "ok")
+
+
+class Evaluator:
+    """假连接：只回答读词典那一条求值"""
+
+    def __init__(self, results):
+        self.results, self.calls = list(results), 0
+
+    def eval(self, expr, await_promise=False):
+        self.calls += 1
+        assert "dict_host.json" in expr and await_promise
+        return self.results.pop(0)
+
+
+cdp = Evaluator([None, {"ok": False, "error": "HTTP 404"},
+                 {"ok": True, "character": {"1102": "散华", 5: "bad"}, "series": None,
+                  "accessory": {"1000": 7}, "emote": "x", "web": {"a": "b"}}])
+n = rewards.Names()
+t0 = time.time()
+n.ensure(cdp, now=t0)
+first = cdp.calls == 1 and not n.ready()
+n.ensure(cdp, now=t0 + 10)
+same = cdp.calls == 1                                   # 一小时之内不再试
+n.ensure(cdp, now=t0 + rewards.Names.RETRY_SEC + 1)
+retry = cdp.calls == 2 and not n.ready() and "404" in n.last_error
+n.ensure(cdp, now=t0 + 2 * rewards.Names.RETRY_SEC + 2)
+done = (cdp.calls == 3 and n.ready() and n.last_error == ""
+        and n.sections == {"character": {"1102": "散华"}, "series": {}, "accessory": {}, "emote": {}})
+check("R6 读词典：失败后一小时内不重试、到点再试；成功后只留四个分节的字符串项", first and same and retry and done)
+
+
+class EvalRaises:
+    def eval(self, expr, await_promise=False):
+        raise RuntimeError("connection closed")
+
+
+n = rewards.Names()
+n.ensure(EvalRaises())
+check("R6b 读词典时连接出错：不抛异常，记下原因", not n.ready() and "connection closed" in n.last_error)
+
+# ============================ R. 本地记录 ============================
+d = fake_dict()
+text, err, rec = rewards.record_opening(None, "left", api=API, popup=POPUP, ts=1700000000,
+                                        history_path=HIST, registry_path=REG, dictionary=d)
+check("R7 接口+弹窗都拿到：记一条开箱，物品登记表补齐名称/图片/类型/稀有度/编号，图片路径入对照表",
+      err is None and rec == {"ts": 1700000000.0, "side": "left", "item": "accessory:accessory_1000", "new": False}
+      and text == "阿布（配件・稀有・重复收集）")
+reg = rewards.load_registry(REG)
+check("R7b 登记表和对照表的内容；历史文件是一行紧凑 JSON",
+      reg["items"]["accessory:accessory_1000"] == {"first": 1700000000.0, "image": POPUP["src"], "type": "accessory",
+                                                  "rarity": "rare", "id": 9, "name": "阿布"}
+      and reg["alias"] == {"accessory_atlas/abc.png": "accessory:accessory_1000"}
+      and HIST.read_text(encoding="utf-8")
+      == '{"ts":1700000000.0,"side":"left","item":"accessory:accessory_1000","new":false}\n')
+
+EMOTE_POPUP = {"src": "https://cdn.example/emote_atlas/e1.png?v=3", "rarity": "common", "type": "emote",
+               "label": "重复收集物", "isNew": False}
+text, err, rec = rewards.record_opening(None, "right", popup=EMOTE_POPUP, ts=1700000100,
+                                        history_path=HIST, registry_path=REG, dictionary=d)
+step1 = (err is None and rec["item"] == "img:emote_atlas/e1.png"
+         and text == "img:emote_atlas/e1.png（表情・普通・重复收集）")
+text, err, rec = rewards.record_opening(
+    None, "right", api={"asset_name": "emote_1102_happy", "asset_type": "emote", "rarity_type": "common"},
+    popup=dict(EMOTE_POPUP, label="新表情！", isNew=True), ts=1700000200,
+    history_path=HIST, registry_path=REG, dictionary=d)
+reg = rewards.load_registry(REG)
+entry = reg["items"].get("emote:emote_1102_happy")
+check("R8 只看到弹窗时先按图片记成临时条目；之后拿到接口字段就把临时条目并进正式条目",
+      step1 and rec["item"] == "emote:emote_1102_happy" and rec["new"] is True
+      and "img:emote_atlas/e1.png" not in reg["items"]
+      and reg["alias"] == {"accessory_atlas/abc.png": "accessory:accessory_1000", "emote_atlas/e1.png": "emote:emote_1102_happy"}
+      and entry == {"first": 1700000100.0, "image": EMOTE_POPUP["src"], "type": "emote", "rarity": "common",
+                    "name": "散华・开心"})
+text, err, rec = rewards.record_opening(None, "right", popup=EMOTE_POPUP, ts=1700000300,
+                                        history_path=HIST, registry_path=REG, dictionary=d)
+check("R8b 之后只有弹窗、没有接口字段：靠对照表认出是同一件物品", rec["item"] == "emote:emote_1102_happy")
+text, err, rec = rewards.record_opening(None, "left", ts=1700000400, history_path=HIST, registry_path=REG)
+check("R9 接口和弹窗都没拿到：照样记下这一箱（内容为空），不出错",
+      err is None and rec == {"ts": 1700000400.0, "side": "left", "item": None, "new": None} and text == "未识别")
+text, err, rec = rewards.record_opening(None, "left", api=API, popup=POPUP, ts=1700000500,
+                                        history_path=_tmp / "nope" / "h.jsonl", registry_path=REG, dictionary=d)
+check("R10 历史文件写不了：返回出错说明，不抛异常", err and "写开箱记录失败" in err and rec is None)
+text, err, rec = rewards.record_opening(None, "left", api=API, popup=POPUP, ts=1700000600,
+                                        history_path=HIST, registry_path=_tmp / "nope" / "i.json", dictionary=d)
+check("R10b 物品表写不了：同样只返回出错说明", err and "写开箱记录失败" in err)
+
+lines = rewards.load_history(HIST)
+check("R11 读回历史：按时间先后；坏行、不认识的行跳过",
+      [r["ts"] for r in lines] == [1700000000.0, 1700000100.0, 1700000200.0, 1700000300.0, 1700000400.0]
+      and lines[0]["item"] == "accessory:accessory_1000")
+BAD = _tmp / "bad.jsonl"
+BAD.write_text('not json\n\n{"ts":3,"side":"up"}\n{"ts":1,"side":"left"}\n{"ts":2,"side":"right","item":"x"}\n',
+               encoding="utf-8")
+check("R11b 历史文件里有垃圾行也能读出能认的", [r["ts"] for r in rewards.load_history(BAD)] == [1, 2]
+      and rewards.load_history(_tmp / "missing.jsonl") == [])
+junk = _tmp / "junk.json"
+junk.write_text("garbage", encoding="utf-8")
+noalias = _tmp / "noalias.json"
+noalias.write_text('{"v":1,"items":{}}', encoding="utf-8")
+check("R12 物品表是坏文件 → 当空的用；缺对照表 → 补一个空的",
+      rewards.load_registry(junk) == rewards.empty_registry()
+      and rewards.load_registry(_tmp / "missing.json") == rewards.empty_registry()
+      and rewards.load_registry(noalias)["alias"] == {})
+rewards.save_registry(reg, junk)
+check("R12b 登记表存盘后能原样读回，不留临时文件",
+      rewards.load_registry(junk) == reg and not junk.with_name("junk.json.tmp").exists())
+
+
+# ============================ R. 开箱接口响应的收集 ============================
+class Net:
+    """带 Network 域的假连接：事件排在 take_events() 里吐，响应正文按脚本给"""
+
+    def __init__(self, events, body=None):
+        self.ev, self.body, self.calls = list(events), body, []
+
+    def call(self, method, **params):
+        self.calls.append((method, params))
+        if method == "Network.getResponseBody":
+            return {"body": self.body, "base64Encoded": False}
+        return {}
+
+    def take_events(self):
+        out, self.ev = self.ev, []
+        return out
+
+
+ev = [{"method": "Network.requestWillBeSent", "params": {"requestId": "n1", "request": {"url": "http://tauri.localhost/x"}}},
+      {"method": "Network.dataReceived", "params": {"requestId": "n1"}},
+      {"method": "Network.requestWillBeSent", "params": {"requestId": "c1", "request": {
+          "url": "https://api.example/api/frontend/chests/open", "method": "POST"}}},
+      {"method": "Network.responseReceived", "params": {"requestId": "c1"}},
+      "junk-not-a-dict",
+      {"method": "Network.loadingFinished", "params": {"requestId": "c1"}}]
+net = Net([], BODY)
+cap = rewards.OpenCapture(net)
+started = cap.start()
+net.ev = ev                     # 事件是点击之后才来的（start 会清掉之前积压的）
+got = cap.poll()
+again = cap.poll()
+cap.stop()
+check("R13 收集开箱接口的响应：start 开 Network 域 → 事件里认出 chests/open → 落地后取回正文并解析；重复 poll 不重复取",
+      started and net.calls[0][0] == "Network.enable" and got and got["asset_name"] == "role_1502_1001.png"
+      and again == got
+      and [m for m, _ in net.calls] == ["Network.enable", "Network.getResponseBody", "Network.disable"])
+net = Net([], BODY)
+cap = rewards.OpenCapture(net)
+cap.start()
+net.ev = ev
+cap.stop()                      # 取完之前就停了：事件被清掉，之后 poll 什么都拿不到
+check("R13b stop 之后再 poll 不会再取响应", cap.poll() is None and net.calls[-1][0] == "Network.disable")
+net = Net([], BODY)
+cap = rewards.OpenCapture(net)
+cap.start()
+net.ev = [{"method": "Network.requestWillBeSent", "params": {"requestId": "c2", "request": {"url": "https://x/api/frontend/chests/open"}}},
+          {"method": "Network.loadingFailed", "params": {"requestId": "c2", "errorText": "net::ERR"}}]
+check("R13c 请求失败了（没加载完）不去取正文", cap.poll() is None
+      and all(m != "Network.getResponseBody" for m, _ in net.calls))
+net = Net([], BODY)
+net.call = lambda method, **p: ({"body": base64.b64encode(BODY.encode()).decode(), "base64Encoded": True}
+                                if method == "Network.getResponseBody" else {})
+cap = rewards.OpenCapture(net)
+cap.start()
+net.ev = [{"method": "Network.requestWillBeSent", "params": {"requestId": "c3", "request": {"url": "https://x/chests/open"}}},
+          {"method": "Network.loadingFinished", "params": {"requestId": "c3"}}]
+check("R13d base64 编码的正文也能解回来", (cap.poll() or {}).get("asset_id") == 602)
+
+
+class NoNet:
+    """没有 call / take_events 的连接（比如离线测试里的假连接）"""
+
+    def eval(self, expr, await_promise=False):
+        return None
+
+
+cap = rewards.OpenCapture(NoNet())
+cap.poll()
+check("R14 连接不支持 Network 域：start 返回 False、poll 返回 None、stop 不出错，全程不抛异常",
+      cap.start() is False and cap.poll() is None and cap.stop() is None and cap.enabled is False)
+check("R15 read_popup：连接出错或返回不是字典时给 None",
+      rewards.read_popup(NoNet()) is None and rewards.read_popup(EvalRaises()) is None)
+
+
+# ============================ P. 汇总 ============================
+NOW = datetime(2026, 12, 7, 12, 0)
+
+
+def ts(day, hour=12, month=12):
+    return datetime(2026, month, day, hour, 0).timestamp()
+
+
+hist = [
+    {"ts": ts(5, 1), "side": "left", "item": "accessory:accessory_1000", "new": True},
+    {"ts": ts(5, 2), "side": "right", "item": "accessory:accessory_1000", "new": False},
+    {"ts": ts(5, 3), "side": "left", "item": None, "new": None},
+    {"ts": ts(6, 1), "side": "left", "item": "img:emote_atlas/e1.png", "new": False},
+    {"ts": ts(7, 1), "side": "right", "item": "emote:emote_1102_happy", "new": False},
+    {"ts": ts(7, 2), "side": "right", "item": "emote:emote_1102_happy", "new": False},
+    {"ts": ts(1, 1, 11), "side": "left", "item": "accessory:accessory_1000", "new": False},      # 窗口之外
+]
+registry = {"v": 1, "items": {
+    "accessory:accessory_1000": {"name": "阿布", "type": "accessory", "rarity": "rare", "image": "https://x/a.png"},
+    "emote:emote_1102_happy": {"name": "散华・开心", "type": "emote", "rarity": "common"}},
+    "alias": {"emote_atlas/e1.png": "emote:emote_1102_happy"}}
+counts = {date(2026, 12, 5): {"left": 40, "right": 44}, date(2026, 12, 4): {"left": 47, "right": 48}}
+data = report.build(hist, registry, counts, now=NOW, days=30)
+cells = {c["date"]: c for c in data["per_day"]}
+c5, c6, c4, c7, c1 = (cells[date(2026, 12, d)] for d in (5, 6, 4, 7, 1))
+check("P1 汇总：窗口是含今天的 30 天",
+      len(data["per_day"]) == 30 and data["per_day"][0]["date"] == date(2026, 11, 8) and data["today"] is c7)
+check("P1b 某一天：数量取日志和记录里较大的那个；这一天开出过的物品合并计数、新增单列",
+      (c5["total"], c5["left"], c5["right"], len(c5["records"])) == (84, 40, 44, 3)
+      and [(i["item"]["key"], i["count"], i["new"]) for i in c5["items"]] == [("accessory:accessory_1000", 2, 1)]
+      and c5["rarity"] == {"rare": 2} and c5["new"] == 1)
+check("P1c 记录比日志多（日志被清过）时以记录为准；只有日志的日子算作未记录内容；窗口外的记录不算",
+      c7["total"] == 2 and c1["total"] == 0 and (c4["total"], len(c4["records"])) == (95, 0)
+      and c4["left"] == 47 and c4["right"] == 48)
+check("P1d 只在弹窗里见过的物品（img:键）经对照表归到正式条目",
+      [(i["item"]["key"], i["count"]) for i in c6["items"]] == [("emote:emote_1102_happy", 1)])
+tot = data["total"]
+check("P1e 合计：箱数、左右、有记录的箱数、认出内容的箱数、新增数、各稀有度箱数",
+      (tot["chests"], tot["left"], tot["right"], tot["recorded"], tot["identified"], tot["new"], tot["rarity"])
+      == (182, 88, 94, 6, 5, 1, {"rare": 2, "common": 3})
+      and tot["first_record"] == ts(5, 1))
+check("P1f 品种清单：新增的排前面；名称取登记表里的，没有就显示物品键",
+      [g["item"]["key"] for g in data["items"]] == ["accessory:accessory_1000", "emote:emote_1102_happy"]
+      and [g["item"]["label"] for g in data["items"]] == ["阿布", "散华・开心"]
+      and data["items"][0]["count"] == 2 and data["distinct"] == 2 and len(data["timeline"]) == 6
+      and data["timeline"][0]["ts"] == ts(7, 2))
+bare = report.build([{"ts": ts(7, 1), "side": "left", "item": "emote:emote_x", "new": None}], {}, {}, now=NOW)
+check("P1g 登记表里没有这个物品：类型从物品键里推出来，不报错",
+      bare["items"][0]["item"]["info"] == {"type": "emote"} and bare["items"][0]["item"]["label"] == "emote:emote_x")
+
+# ============================ P. 网页 ============================
+evil_hist = [{"ts": ts(7, 1), "side": "left", "item": 'hat:<b>&"x', "new": True}]
+evil_reg = {"v": 1, "items": {'hat:<b>&"x': {"name": '<script>alert("x")</script>', "type": "hat",
+                                              "rarity": "rare", "image": 'https://x/a.png?"onerror="alert(1)'}},
+            "alias": {}}
+page = report.render(report.build(evil_hist, evil_reg, {}, now=NOW))
+check("P2 网页里的动态内容全部转义：名称和图片地址里的引号、尖括号都变成实体，原始的物品键不出现在页面里",
+      "<script>alert" not in page and "&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;" in page
+      and 'hat:<b>&"x' not in page and "a.png?&quot;onerror=&quot;alert(1)" in page
+      and "<title>Tappo 开箱战报 2026-12-07</title>" in page and "<!DOCTYPE html>" in page)
+page = report.render(report.build([], {}, {}, now=NOW))
+check("P2b 一点数据都没有：出一张说明情况的页面，不报错", "还没有开箱记录" in page and "<table" not in page)
+page = report.render(data)
+balanced = True
+for tag in ("div", "table", "tr", "td", "main", "svg", "ol", "li", "span", "details", "summary"):
+    if len(re.findall(r"<%s[\s>]" % tag, page)) != page.count("</%s>" % tag):
+        balanced = False
+        break
+check("P2c 正常页面：汇总卡的数字、今天的行、每日 30 行、时间线都对得上，标签全部配对",
+      balanced and '<div class="num">182</div>' in page and "左 88・右 94" in page and page.count("<tr") == 31
+      and 'tr class="today"' in page and "12-05" in page and page.count('<ol class="timeline">') == 1
+      and page.count('<li><span class="t">') == 6 and "记录功能自 2026-12-05 01:00 起生效" in page
+      and "当时还没有记录功能" in page and "开出 3 次" in page and '<span class="badge new">新</span>' in page)
+many = [{"ts": ts(7, 0) + 60 * i, "side": "left", "item": f"emote:emote_{i:03d}", "new": i < 15}
+        for i in range(15)]
+page = report.render(report.build(many, {}, {}, now=NOW))
+check("P2d 一天里品种太多：先列 12 种，其余折叠进「还有 N 种」",
+      page.count('<span class="chip') >= 12 and "还有 3 种" in page and page.count("<details>") == 1
+      and '<span class="chip new"' in page)
+chart = report._chart(data["per_day"])
+check("P2e 柱状图：窗口里每个日子都有柱（没开箱的日子画一条底线），悬停说明写明构成；汇总卡片写明上限 96",
+      len(set(re.findall(r"<title>(\d\d-\d\d)：", chart))) == 30 and chart.count("<rect") >= 30
+      and "12-04：95 箱（未记录内容 95）" in chart
+      and "12-05：84 箱（稀有 2，没认出 1，未记录内容 81）" in chart
+      and "上限 96 箱" in page)
+
+# ============================ P. 日志计数 ============================
+LOG = _tmp / "daemon.log"
+LOG.write_text(
+    "[2026-12-05 01:00:00] 开箱成功[left] 字元 1→0\n"
+    "[2026-12-05 01:30:00] 开箱成功[right] 字元 1→0\n"
+    "垃圾 开箱成功[left]\n"
+    "[2026-12-05 02:00:00] 静默巡检\n"
+    "[2026-12-04 23:00:00] 开箱成功[left] 字元 1→0\n"
+    "[2026-12-01 23:00:00] 开箱成功[left] 字元 1→0\n", encoding="utf-8")
+want = [date(2026, 12, 5), date(2026, 12, 4), date(2026, 12, 3)]
+got = report.log_counts(want, LOG)
+check("P3 从日志里数每天的开箱：只认「开箱成功[侧]」行、只数窗口内的日子",
+      got == {date(2026, 12, 5): {"left": 1, "right": 1}, date(2026, 12, 4): {"left": 1, "right": 0}}
+      and report.log_counts(want, _tmp / "none.log") == {})
+TAIL = _tmp / "tail.log"
+line = "[2026-12-05 00:00:00] 开箱成功[left] 字元 1→0\n"
+TAIL.write_text(line * 6, encoding="utf-8")
+size = len(line.encode("utf-8"))
+saved = report.LOG_READ_LIMIT
+try:
+    report.LOG_READ_LIMIT = 3 * size + 5          # 只读末尾 3 行多一点：落点在第 3 行中间
+    got = report.log_counts([date(2026, 12, 5)], TAIL)
+    report.LOG_READ_LIMIT = 3 * size               # 正好落在行首
+    got2 = report.log_counts([date(2026, 12, 5)], TAIL)
+finally:
+    report.LOG_READ_LIMIT = saved
+check("P3b 日志太大时只读末尾：落点所在的半行丢掉，后面的行照常数",
+      got[date(2026, 12, 5)]["left"] == 3 and got2[date(2026, 12, 5)]["left"] == 2)
+
+# ============================ P. 生成文件 ============================
+out = _tmp / "sub" / "r.html"
+check("P4 战报文件不存在时 refresh_if_exists 不凭空创建", report.refresh_if_exists(out) is False and not out.exists())
+out.parent.mkdir()
+out.write_text("old", encoding="utf-8")
+check("P4b 文件已存在时刷新它", report.refresh_if_exists(out) is True and "<h1>" in out.read_text(encoding="utf-8"))
+path, data2 = report.generate(_tmp / "g.html", now=NOW, history=hist, registry=registry, log_file=_tmp / "none.log")
+check("P4c generate：写到指定位置，先写临时文件再替换，不留 .tmp",
+      path == _tmp / "g.html" and path.exists() and data2["total"]["chests"] == 6
+      and not (_tmp / "g.html.tmp").exists())
+
+after_files = listing()
+check("P5 整个测试没有在项目目录里新增或改动任何文件（记录、物品表、战报都只写临时目录）",
+      after_files == before_files)
+
+failed = [n for n, ok in results if not ok]
+print(f"\n{len(results) - len(failed)}/{len(results)} 通过" + (f"，失败: {failed}" if failed else ""))
+import shutil
+shutil.rmtree(_tmp, ignore_errors=True)
+sys.exit(1 if failed else 0)

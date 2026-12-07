@@ -22,6 +22,11 @@ t.WATCH_STATE_FILE = _tmp / "watch.json"
 time.sleep = lambda s: None          # 加速：开箱核对循环里的等待
 t.FARM_ENABLE = False                # 这些用例不涉及攒字元
 _REAL_LAUNCH = t.launch_app          # T14 会把它换成假的，T17 要用回真的
+import report
+import rewards
+rewards.HISTORY_FILE = _tmp / "history.jsonl"     # 开箱记录、物品表、战报网页同样只写临时目录
+rewards.ITEMS_FILE = _tmp / "items.json"
+report.REPORT_FILE = _tmp / "report.html"
 
 
 class FakeCDP:
@@ -346,6 +351,145 @@ t.should_follow_exit.streak = 0
 t.app_running = lambda: True
 still = [t.should_follow_exit() for _ in range(5)]
 check("T21 连续 3 轮应用都不在才判定跟随退出；应用还在时一轮都不计", gone == [False, False, True] and not any(still))
+
+# ---- T22 开箱成功后记一条开箱记录。什么都没收集到时记成"未识别"，开箱本身不受影响 ----
+cdp = fresh(); ok_open(cdp)
+opened, detail, reason = t.open_one(cdp, "left")
+rec = rewards.load_history()[-1]
+check("T22 开箱成功 → 追加一条开箱记录（没收集到奖励就是空内容），日志里写明「奖励：未识别」",
+      opened and reason == "ok" and "奖励：未识别" in detail and rec["side"] == "left" and rec["item"] is None
+      and abs(rec["ts"] - t.open_one.last_open["left"]) < 1)
+
+
+class FakeCDPReward(FakeCDP):
+    """会弹奖励弹窗、并且带着 Network 域的假连接：走一遍开箱记录的完整链路"""
+
+    def __init__(self, popup, body):
+        super().__init__()
+        self.popup, self.body, self.calls, self.pending, self.popup_reads = popup, body, [], [], 0
+
+    def eval(self, expr, await_promise=False):
+        if "chest-reward-popup" in expr:
+            self.popup_reads += 1
+            return self.popup
+        res = super().eval(expr, await_promise)
+        if "btn.click()" in expr and res == "clicked":       # 点击之后页面自己发出开箱请求
+            self.pending = [
+                {"method": "Network.requestWillBeSent", "params": {"requestId": "c1", "request": {
+                    "url": "https://api.example/api/frontend/chests/open"}}},
+                {"method": "Network.loadingFinished", "params": {"requestId": "c1"}}]
+        return res
+
+    def call(self, method, **params):
+        self.calls.append(method)
+        if method == "Network.getResponseBody":
+            return {"body": self.body, "base64Encoded": False}
+        return {}
+
+    def take_events(self):
+        out, self.pending = self.pending, []
+        return out
+
+
+def fresh_reward(popup, body, side="left"):
+    """带奖励的假连接 + 一侧就绪的宝箱"""
+    cdp = FakeCDPReward(popup, body)
+    cdp.buttons = [btn(side)]
+    ok_open(cdp)
+    return cdp
+
+
+BODY = json.dumps({"code": 0, "message": "Success", "request_id": "req-1", "data": {
+    "asset_id": 602, "asset_name": "role_1502_1001.png", "asset_type": "character_skin", "click_consume": 1000,
+    "left_next_time": 1796619171879, "rarity_type": "common", "right_next_time": 1796617966392}})
+POPUP = {"src": "https://cdn.example/character_atlas/abc.png?v=1", "rarity": "common", "type": "character_skin",
+         "label": "重复收集物", "isNew": False}
+rewards.names().sections = {"character": {"1502": "漂泊者（女）"}, "series": {"1001": "经典"},
+                            "accessory": {}, "emote": {}}       # 预置词典：测试里不去读页面
+cdp = fresh_reward(POPUP, BODY)
+opened, detail, reason = t.open_one(cdp, "left")
+rec = rewards.load_history()[-1]
+entry = rewards.load_registry()["items"].get("character_skin:role_1502_1001") or {}
+check("T23 接口响应和弹窗都拿到：记录里有物品和「重复」，登记表里有中文名/图片/类型/稀有度，日志写出中文名",
+      opened and reason == "ok" and rec["item"] == "character_skin:role_1502_1001" and rec["new"] is False
+      and entry.get("name") == "漂泊者（女）・经典" and entry.get("image") == POPUP["src"]
+      and entry.get("rarity") == "common" and entry.get("id") == 602
+      and "奖励：漂泊者（女）・经典（角色・普通・重复收集）" in detail)
+check("T23b Network 域在点击前打开、开箱结束后关闭；接口响应里和奖励无关的字段不落盘",
+      cdp.calls[0] == "Network.enable" and cdp.calls[-1] == "Network.disable"
+      and "request_id" not in json.dumps(entry) and "next_time" not in json.dumps(entry))
+check("T23c 弹窗只读一次就够；确认开箱记录（第 5 看）时两样都已到手，立刻返回不多等", cdp.popup_reads == 1)
+
+cdp = fresh_reward(None, BODY)
+opened, detail, reason = t.open_one(cdp, "left")
+rec = rewards.load_history()[-1]
+check("T24 只拿到接口响应（错过了弹窗）：物品照样认得出，只是不知道是新增还是重复",
+      opened and rec["item"] == "character_skin:role_1502_1001" and rec["new"] is None
+      and "漂泊者（女）・经典（角色・普通）" in detail)
+POPUP2 = {"src": "https://cdn.example/accessory_atlas/q.png?v=2", "rarity": "epic", "type": "accessory",
+          "label": "新配件！", "isNew": True}
+cdp = fresh_reward(POPUP2, '{"code":10002,"message":"token expired","data":null}', side="right")
+opened, detail, reason = t.open_one(cdp, "right")
+rec = rewards.load_history()[-1]
+check("T24b 只拿到弹窗（接口响应是失败的/没抓到）：按图片记下物品和「新增」",
+      opened and rec["item"] == "img:accessory_atlas/q.png" and rec["new"] is True
+      and "（配件・史诗・新增）" in detail)
+
+
+class FakeCDPPopupRaises(FakeCDPReward):
+    def eval(self, expr, await_promise=False):
+        if "chest-reward-popup" in expr:
+            raise RuntimeError("websockets raise WebSocketConnectionClosedException")
+        return super().eval(expr, await_promise)
+
+
+cdp = FakeCDPPopupRaises(POPUP, BODY)
+cdp.buttons = [btn("left")]; ok_open(cdp)
+opened, detail, reason = t.open_one(cdp, "left")
+check("T25 读弹窗时调试连接抖了一下：当作没看到弹窗，开箱照常完成", opened and reason == "ok"
+      and rewards.load_history()[-1]["item"] == "character_skin:role_1502_1001")
+
+saved_mod, sys.modules["rewards"] = sys.modules.get("rewards"), None       # 让 import rewards 直接失败
+try:
+    cdp = fresh_reward(POPUP, BODY)
+    opened, detail, reason = t.open_one(cdp, "left")
+finally:
+    sys.modules["rewards"] = saved_mod
+check("T26 奖励模块坏了（导入失败）：开箱照常成功，只是记不下奖励，并在日志里说明原因",
+      opened and reason == "ok" and "奖励：未记录" in detail and "rewards.py" in detail)
+
+n = len(rewards.load_history())
+saved_hist = rewards.HISTORY_FILE
+rewards.HISTORY_FILE = _tmp / "nope" / "history.jsonl"                      # 记录文件写不了
+try:
+    cdp = fresh(); ok_open(cdp)
+    opened, detail, reason = t.open_one(cdp, "left")
+finally:
+    rewards.HISTORY_FILE = saved_hist
+log_text = t.LOG_FILE.read_text(encoding="utf-8")
+check("T27 记录文件写不了：开箱照常成功，日志里写明「写开箱记录失败」", opened and reason == "ok"
+      and "写开箱记录失败" in log_text and len(rewards.load_history()) == n)
+
+report.REPORT_FILE.write_text("old", encoding="utf-8")
+cdp = fresh(); ok_open(cdp)
+t.open_one(cdp, "left")
+check("T28 战报网页已经生成过：之后每次开箱都自动更新它",
+      "<h1>" in report.REPORT_FILE.read_text(encoding="utf-8"))
+report.REPORT_FILE.unlink()
+cdp = fresh(); ok_open(cdp)
+t.open_one(cdp, "left")
+check("T28b 没生成过战报网页：不会凭空多出这个文件", not report.REPORT_FILE.exists())
+saved_report = report.REPORT_FILE
+report.REPORT_FILE = _tmp / "report_is_a_dir"                               # 战报的位置被一个同名文件夹占着：写不进去
+report.REPORT_FILE.mkdir()
+try:
+    cdp = fresh(); ok_open(cdp)
+    opened, detail, reason = t.open_one(cdp, "left")
+finally:
+    report.REPORT_FILE.rmdir()
+    report.REPORT_FILE = saved_report
+check("T28c 战报网页刷新失败：只记一行日志，开箱和记录都不受影响",
+      opened and reason == "ok" and "刷新战报网页失败" in t.LOG_FILE.read_text(encoding="utf-8"))
 
 failed = [n for n, c in results if not c]
 print(f"\n{len(results) - len(failed)}/{len(results)} 通过" + (f"，失败: {failed}" if failed else ""))

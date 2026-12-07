@@ -3,6 +3,10 @@
 *.log.*
 tappo_watch_state.json
 config.json
+# 开箱记录、物品名称表、战报网页：属于这台电脑的运行数据
+tappo_history.jsonl
+tappo_items.json
+tappo_report.html
 
 # Python
 __pycache__/

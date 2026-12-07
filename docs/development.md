@@ -19,14 +19,18 @@
   tappo.py（CLI，双击的 .bat 也调用它）                  │ Chrome DevTools 协议
     ├─ install / uninstall  ──▶ 注册表值 + 计划任务       │ ws://127.0.0.1:9223
     ├─ start / stop / restart ─▶ scripts\daemon.ps1     ▼
-    ├─ status / log / stats / config             WuwaTappo（Tauri + WebView2）
-    └─ update ──▶ scripts\apply_update*.ps1       宠物页面 http://tauri.localhost/#/
+    ├─ status / log / stats / report / config   WuwaTappo（Tauri + WebView2）
+    └─ update ──▶ scripts\apply_update*.ps1     宠物页面 http://tauri.localhost/#/
+                                                    │
+                              每次开箱 ─▶ rewards.py（记下开了什么）─▶ report.py（战报网页）
 ```
 
 | 文件 | 职责 |
 |---|---|
 | `tappo_autochest.py` | 守护本体。排程、开箱、攒字元、失败处理、单实例锁、看门狗。**只做和桌宠页面有关的事**，不碰注册表和计划任务 |
 | `cdp.py` | DevTools 协议客户端：找一个可用的回环地址、从调试端口上的多个页面里挑出宠物页、收发命令。自带一个标准库 WebSocket 实现 |
+| `rewards.py` | 开箱奖励：点击前后收集页面自己发出的那条开箱请求的响应（调试连接的 Network 域只在那一小段里开着）和奖励弹窗，查出物品中文名，把每次开箱追加到 `tappo_history.jsonl`，物品信息记在 `tappo_items.json` |
+| `report.py` | 开箱战报：把开箱记录、物品表和日志里的数量汇成一张离线网页 `tappo_report.html`。守护每次开箱后刷新它（文件已存在才刷新） |
 | `tappo.py` | 命令行入口。读系统现状（只读）、写/删兼容性标志（它唯一自己写注册表的地方）、调用 `scripts/` |
 | `scripts/common.ps1` | 找 `pythonw.exe`、找 `WuwaTappo.exe`、找/停本目录的守护 |
 | `scripts/daemon.ps1` | 计划任务的注册/删除、守护的启停。守护能通过任务启动就通过任务（这样任务计划的"失败自动重启"才管得到它） |
@@ -70,11 +74,16 @@
 | 状态 | Vue 应用的 Pinia：`#app.__vue_app__._context.config.globalProperties.$pinia` → store `GlobalState`；字段 `userInfo`、`userInfo.total_click_count`、`userInfo.total_click_consume`、`localClickCount`、`userInfo.left_treasure_chest`、`userInfo.right_treasure_chest` |
 | 宝箱按钮 | `.reward-anchor--left button.reward-btn`、`.reward-anchor--right button.reward-btn`（未就绪时渲染的是倒计时圈，没有这个按钮） |
 | 攒字元 | store 的方法 `incrementLocalClickCount()` |
+| 奖励弹窗（战报用） | `.chest-reward-popup`：class 上的 `chest-reward-popup--<稀有度>` 和 `chest-reward-popup--<类型>`；`img.prize-image` 的 `src`（物品图片）；`.chest-reward-popup__label`（"新角色！/ 新配件！/ 新表情！/ 重复收集物"，带 `--new-type` 修饰符的是新增）。弹窗只停留约 2.5 秒 |
+| 开箱接口（战报用） | 页面点击后自己请求 `api/frontend/chests/open`，响应 `data` 里的 `asset_name`（如 `role_1502_1001.png`、`accessory_1000.png`、`emote_1102_angry.png`）、`asset_type`、`asset_id`、`rarity_type` |
+| 物品名称词典（战报用） | `localStorage['appearance_dict_assets_host_v1']` 是资源服务器地址；`<地址>/app/json-host/dict_host.json` 里的 `url.zh` 是中文词典（`character` / `series` / `accessory` / `emote` 四个分节） |
 
 - 字元余额 = `total_click_count − total_click_consume`，和界面显示一致；有效余额再叠加尚未入账的 `localClickCount`。
 - `left/right_treasure_chest` 只用来判断"刚才是不是开了"（值变了），**不能**当"下次就绪时间"用：实测它不随每次开箱刷新。
   可再开时间一律按"本地上次开箱时刻 + 30 分钟"估算。
 - 开箱动作是 `button.click()`，走的是页面自己的处理链（登录校验 → 后端接口 → 扣字元 → 奖励弹窗）。
+- 背包列表、图鉴、名称词典都在宠物组件 `<script setup>` 的闭包里：生产构建没有 `setupState`，`app._instance` 也是空的，
+  从页面外面**读不到**。所以战报只用两样东西——DOM（弹窗）和网络响应（开箱接口），词典则让页面自己去读。
 
 ### 开箱与失败处理
 
@@ -88,6 +97,25 @@
 | `noop` | 页面正常、登录正常，点了没开（实际只有网络超时） | 阶梯退避 60 → 180 → 600 秒；该侧 30 分钟没再失败就回到第一级 |
 
 "掉登录"要连续 3 轮（约 45 秒）读不到登录态才判定，避免页面启动初期误报。
+
+### 开箱内容是怎么记下来的
+
+`open_one()` 点击之后的那十几秒，每 0.4 秒读一次页面（核对话记录还是每 2 秒一次）。多出来的这些次读取是为了
+"顺手"收集这一箱开了什么，三样东西都是只读的：
+
+1. **开箱接口的响应**（权威来源）。点击之前先 `Network.enable`，页面的 `chests/open` 请求落地后用
+   `Network.getResponseBody` 取回正文，只留 `asset_name / asset_type / asset_id / rarity_type / click_consume`
+   五个字段，开箱结束立刻 `Network.disable`。宠物页面很忙（Tauri 的 IPC 每秒好几次），Network 域常开着事件太多，
+   所以只在开箱的这一小段里开。
+2. **奖励弹窗**：物品图片、类型、稀有度、"新增/重复"。
+3. **物品名称词典**：物品键（如 `role_1502_1001`）要靠页面资源服务器上的公开词典才能变成中文名。
+   让页面自己 `fetch` 一份回来（页面启动时本来就读它），每个守护进程只读一次，失败一小时内不再试。
+   名称的拼法照搬页面的 `resolve*DisplayName`：直接命中就用；角色是"角色名・系列名"，配件按编号查，
+   表情是"角色名・表情名"。
+
+接口和弹窗各自可能拿不到（网络慢、页面改版），所以物品键以接口为准；只有弹窗时按图片路径记成 `img:…` 的临时条目，
+等哪次同时拿到接口字段，再并进正式条目（`tappo_items.json` 里的 `alias` 是图片路径 → 物品键的对照，旧记录靠它归位）。
+任何一步出错都只写一行日志：**开箱已经完成，记录只是附带品**。`rewards.py` 是用到时才导入的，它坏了守护照常开箱。
 
 ### 攒字元
 
@@ -114,6 +142,10 @@
 - 每一步都带超时，不会无限阻塞。超时后连接不作废：已经收到的半帧留在缓冲里，下次继续解析。
 - 连接一旦不可用（对端关闭、收到关闭帧、解析不了的帧）就关掉 socket 再抛 `ConnectionClosed`，不留给垃圾回收。
 - 握手不带 `Origin` 头：新版 Chromium 的 DevTools 端口拒绝带 Origin 的握手。
+- **事件进缓冲**：`call()` 等回应期间收到的事件（没有 `id` 的消息）留在一个有上限的缓冲里，`take_events()` 取走即清空。
+  没有后台线程，事件只会在等回应时被读出来，所以调用方要隔一会儿发一条命令才能把事件"带出来"。
+  **处理事件的途中绝不能嵌套发命令**：嵌套的那次调用会把外层正在等的回应当成事件吃掉，外层就永远等下去
+  （观察脚本踩过，只能强杀）——先 `take_events()`，再逐条处理、逐条发命令。
 
 调试端口上同时挂着多个页面（about / oss-notice / toast / update / login / panel，更新时还有 installer），
 `find_pet_ws()` 只认根路由，永远排除安装器页；认不出根路由时退回"最后一个非安装器页"。
@@ -128,11 +160,14 @@
 | `scripts/daemon.ps1` | `register`：注册/改写计划任务；`remove`：删除计划任务；各动作都会结束本目录启动的守护进程 |
 | `scripts/start_tappo.ps1` | 启动 WuwaTappo 进程（并在自己的进程环境里设一个环境变量） |
 | `scripts/apply_update.ps1` 及 `_elevated` | 结束守护、WuwaTappo、更新安装器进程；运行已下载的官方安装包；写本目录的 `tappo_update.log` |
-| `tappo_autochest.py` | 只写本目录的日志和状态文件；会启动/结束 WuwaTappo 和卡死的旧安装器 |
+| `tappo_autochest.py` | 只写本目录的日志和状态文件；会启动/结束 WuwaTappo 和卡死的旧安装器。开箱后调用下面两个模块记录奖励、刷新战报 |
+| `rewards.py` | 追加本目录的 `tappo_history.jsonl`，改写本目录的 `tappo_items.json`（先写 `.tmp` 再替换）；点击宝箱前打开调试连接的 Network 域、取回页面自己那条开箱请求的响应、开箱结束后关掉；让页面 `fetch` 它自己资源服务器上的公开词典 |
+| `report.py` | 只写本目录的 `tappo_report.html`（先写 `.tmp` 再替换） |
 | `scripts/common.ps1`、`tools/scan_bundle.py`、`tests/*` | 无（`tests/test_scripts.py` 只写临时任务名、临时注册表键和临时目录，结束时清理） |
 
 想自己核对一遍，在仓库里搜这些词就够了：`winreg`、`SetValueEx`、`DeleteValue`、`Register-ScheduledTask`、
-`Unregister-ScheduledTask`、`Start-ScheduledTask`、`Stop-ScheduledTask`、`Stop-Process`、`taskkill`、`Start-Process`、`set_compat_flag`。
+`Unregister-ScheduledTask`、`Start-ScheduledTask`、`Stop-ScheduledTask`、`Stop-Process`、`taskkill`、`Start-Process`、`set_compat_flag`、
+`Network.enable`、`getResponseBody`、`fetch(`。
 
 ## 几个硬约定
 
@@ -150,6 +185,8 @@
 7. **对系统的改动只限上面那两处**。要新增任何系统级改动，先更新 README 的清单，再动代码。
 8. **改了守护的失败/退避/排程逻辑，先跑 `python tests/test_failure_policy.py`**；重启守护用
    `python tappo.py restart`，不要直接起 `pythonw`。
+9. **开箱记录和战报是"顺手"的功能**。它们出的任何错都只能记一行日志：不能让开箱失败，也不能让开箱变慢
+   （读词典失败一小时内不再试，Network 域只在开箱的那几秒开着）。测试里它们只往临时目录写。
 
 ## 测试
 
@@ -159,9 +196,10 @@ python tests/run_all.py
 
 | 文件 | 测什么 | 怎么做到不碰真实环境 |
 |---|---|---|
-| `test_cdp.py` | 帧编解码向量、握手请求格式、超时后连接不作废、半帧不错位、分片重组、回应 ping、Closing 握手、从多个页面里选宠物页 | 用假 socket 按脚本吐字节，不走网络。对照测试在回环地址上临时起一个服务端 |
-| `test_failure_policy.py` | 守护对各类失败的处理、配置校验、单实例锁（含跨进程、持锁进程被杀）、拉起失败的日志、跟随退出的判断顺序 | `FakeCDP` 按表达式分派；日志和状态文件指向临时目录；锁用测试专用的名字 |
-| `test_scripts.py` | 真的走一遍：计划任务注册/启动/停止/重启/删除、兼容性标志写/删、`config` 命令、`.bat` 分发器 | **临时任务名**、**临时注册表键**、**临时目录**。目录里的"守护"是真实源码，只是入口换成睡眠。结束时清理，并核对真实的任务和标志前后完全一致 |
+| `test_cdp.py` | 帧编解码向量、握手请求格式、超时后连接不作废、半帧不错位、分片重组、回应 ping、Closing 握手、事件缓冲、从多个页面里选宠物页 | 用假 socket 按脚本吐字节，不走网络。对照测试在回环地址上临时起一个服务端 |
+| `test_report.py` | 奖励字段的整理、物品中文名的拼法、词典读取失败后的重试节流、本地记录文件（坏文件、写不了）、开箱接口响应的收集、战报的汇总/转义/折叠/日志计数 | 假连接按脚本给事件和响应正文；记录、物品表、网页、日志样本全在临时目录，并核对项目目录一个文件都没变 |
+| `test_failure_policy.py` | 守护对各类失败的处理、开箱记录（T22~T28：没收集到、只有一边、连接抖动、奖励模块坏了、文件写不了）、配置校验、单实例锁（含跨进程、持锁进程被杀）、拉起失败的日志、跟随退出的判断顺序 | `FakeCDP` 按表达式分派；日志、状态文件、记录文件指向临时目录；锁用测试专用的名字 |
+| `test_scripts.py` | 真的走一遍：计划任务注册/启动/停止/重启/删除、兼容性标志写/删、`config` 命令、`report` 命令、`.bat` 分发器 | **临时任务名**、**临时注册表键**、**临时目录**。目录里的"守护"是真实源码，只是入口换成睡眠。结束时清理，并核对真实的任务和标志前后完全一致 |
 
 `test_scripts.py` 需要装了 WuwaTappo 才会跑安装/卸载那几项；没装会跳过它们。它不会在测试里拉起 Tappo。
 
@@ -170,16 +208,17 @@ python tests/run_all.py
 ## Tappo 更新后的适配流程
 
 1. 等官方更新装完（卡住就用 `python tappo.py update`）。
-2. `python tools/scan_bundle.py`：它会拉取新版页面引用的全部 JS，核对上表里守护依赖的 8 个名字是否还在，
-   并统计反自动化检测相关的关键字。只读，不改任何东西；给了目录参数会把 JS 存下来（放进 `dev/`，不入库）。
+2. `python tools/scan_bundle.py`：它会拉取新版页面引用的全部 JS，核对上表里守护依赖的 8 个名字、
+   以及战报依赖的 10 个名字是否还在，并统计反自动化检测相关的关键字。只读，不改任何东西；给了目录参数会把 JS 存下来（放进 `dev/`，不入库）。
 3. `python tappo.py status` 和 `python tappo.py log -n 50`，确认在正常开箱。
 
-结论是"8/8 都在"就结束了。缺了依赖的话：
+两行结论都是"都在"就结束了。缺了依赖的话：
 
 4. 在存下来的 JS 里找新的选择器 / 字段名 / 方法名。
-5. 改 `tappo_autochest.py` 里的 `STATE_JS`、`BUTTONS_JS`、`INCR_JS_TMPL` 和点击用的选择器；
-   同步更新 `tools/scan_bundle.py` 里的 `DEPS` 和它内嵌 JS 里的两份清单。
-6. 补一条回归用例到 `tests/test_failure_policy.py`，跑 `python tests/run_all.py`。
+5. 守护部分：改 `tappo_autochest.py` 里的 `STATE_JS`、`BUTTONS_JS`、`INCR_JS_TMPL` 和点击用的选择器。
+   战报部分：改 `rewards.py` 里的 `POPUP_JS`、`DICT_JS`，以及 `parse_open_response` / `normalize_api` 认的字段名。
+   同步更新 `tools/scan_bundle.py` 里的 `DEPS`、`REPORT_DEPS`。
+6. 补一条回归用例到 `tests/test_failure_policy.py` 或 `tests/test_report.py`，跑 `python tests/run_all.py`。
 7. 提交并在 CHANGELOG 里记一笔"适配 x.y.z"。
 
 ## 踩过的坑
@@ -199,3 +238,7 @@ python tests/run_all.py
 - **页面的 `*_treasure_chest` 字段不随开箱刷新**，当"下次就绪时间"用会打印出几个小时前的旧值。
 - **Windows 上 `seek(-N, SEEK_END)` 对小于 N 字节的文件直接报错**，读文件尾部要先取大小再定位。
 - **`ForEach-Object { }` 里给外层变量赋值只改到局部副本**，要改外层就用 `foreach` 语句。
+- **奖励弹窗只停留约 2.5 秒**，开箱记录又每 2 秒才核对一次，所以点击后改成每 0.4 秒读一次页面，不然会错过。
+- **页面组件闭包里的状态从外面读不到**（生产构建没有 `setupState`，`app._instance` 是空的）：背包、图鉴、词典都拿不到。
+  能用的只有 DOM 和网络响应；公开词典让页面自己 `fetch`。
+- **处理调试事件时嵌套发命令会死等**：嵌套的调用把外层在等的回应吃掉了。先把事件取空，再逐条处理。

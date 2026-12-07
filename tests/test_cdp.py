@@ -237,6 +237,13 @@ with fake_wire([resp(1, {"result": {"type": "number", "value": 2}})]) as (d, soc
 with fake_wire([stext({"method": "Page.loadEventFired", "params": {}}), resp(99, {"stale": True}),
                 stext({"id": 2, "method": "Runtime.consoleAPICalled", "params": {}}), resp(1, {"v": 8})]) as (d, sock):
     check("C8 等回应期间收到的事件、别的编号的回应都被跳过", d.call("X") == {"v": 8})
+with fake_wire([stext({"method": "Network.requestWillBeSent", "params": {"requestId": "a"}}), resp(7, {"other": 1}),
+                stext({"method": "Network.loadingFinished", "params": {"requestId": "a"}}), resp(1, {"v": 81})]) as (d, sock):
+    got = d.call("X")
+    events = d.take_events()
+    check("C8b 等回应期间收到的事件（没有 id 的消息）留在缓冲里，take_events 取走并清空；别的编号的回应不进缓冲",
+          got == {"v": 81} and [e["method"] for e in events] == ["Network.requestWillBeSent", "Network.loadingFinished"]
+          and d.take_events() == [] and d.events.maxlen == c.EVENT_BUFFER)
 with fake_wire([stext(json.dumps({"id": 1, "result": {"big": "分" * 5000}}), fragments=7)]) as (d, sock):
     check("C9 分成 7 个分片的回应能拼回完整 JSON", d.call("X") == {"big": "分" * 5000})
 with fake_wire([sframe(9, b"ping-payload"), resp(1, {"v": 9})]) as (d, sock):

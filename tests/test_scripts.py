@@ -64,7 +64,7 @@ BOX = Path(tempfile.mkdtemp(prefix="tappo_sandbox_"))
 (BOX / "scripts").mkdir()
 for f in (ROOT / "scripts").glob("*.ps1"):
     shutil.copy(f, BOX / "scripts" / f.name)
-for name in ("cdp.py", "tappo.py", "tappo.bat"):
+for name in ("cdp.py", "tappo.py", "tappo.bat", "rewards.py", "report.py"):
     shutil.copy(ROOT / name, BOX / name)
 src = (ROOT / "tappo_autochest.py").read_text(encoding="utf-8")
 entry = 'if __name__ == "__main__":\n    main()'
@@ -253,6 +253,16 @@ try:
     # ---- S9 bat 分发器 ----
     r = subprocess.run(["cmd", "/c", str(BOX / "tappo.bat"), "--version"], capture_output=True, timeout=60)
     check("S9  tappo.bat 找得到 Python，并把参数转交给 tappo.py", r.returncode == 0 and b"tappo.py" in r.stdout)
+
+    # ---- S9b 战报：report 命令和双击用的 .bat ----
+    page_file = BOX / "tappo_report.html"
+    code, out = cli_run("report", "--no-open")
+    page = page_file.read_text(encoding="utf-8") if page_file.exists() else ""
+    launcher = (ROOT / "查看战报.bat").read_bytes()
+    check("S9b report --no-open：在（沙箱）目录里生成战报网页并返回 0，没有记录时页面如实说明",
+          code == 0 and "<h1>" in page and "还没有开箱记录" in out and "战报已生成" in out)
+    check("S9c 查看战报.bat 是纯 ASCII，调用 tappo.bat report；没有残留的临时文件",
+          launcher.isascii() and b'tappo.bat" report' in launcher and not (BOX / "tappo_report.html.tmp").exists())
 finally:
     clean = cleanup()
 

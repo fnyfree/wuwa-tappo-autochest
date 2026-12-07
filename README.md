@@ -10,6 +10,7 @@
 - 零第三方依赖：只需要 Windows + Python，不用 `pip install` 任何东西
 - 对系统的改动只有两处（一条注册表值、一个计划任务），`uninstall` 全部还原，[明细在此](#它对系统做了什么)
 - 不模拟键盘鼠标，不改游戏客户端，不读游戏文件，不向任何服务器发送数据
+- 每开一箱都记下开了什么，一张[战报网页](#开箱战报)看清每天开了多少、得了什么
 
 ## 目录
 
@@ -18,6 +19,7 @@
 - [环境要求](#环境要求)
 - [快速开始](#快速开始)
 - [日常使用](#日常使用)
+- [开箱战报](#开箱战报)
 - [配置](#配置)
 - [它对系统做了什么](#它对系统做了什么)
 - [Tappo 官方更新时怎么办](#tappo-官方更新时怎么办)
@@ -41,6 +43,7 @@ WuwaTappo（鸣潮 Tappo 桌宠）左右各有一个宝箱，每个 30 分钟冷
 | 失败自动恢复 | 网络超时按 60 → 180 → 600 秒阶梯重试；掉登录、调试连接断开**不**计入失败，恢复后立刻继续 |
 | 开机自启 | 登录 Windows 后由计划任务拉起守护，守护再把桌宠带起来 |
 | 自我保护 | 同一时间只会有一个守护；主循环卡死超过 15 分钟自动转储现场并重启自己 |
+| 开箱战报 | 每开一箱记下开出的物品、稀有度、是新增还是重复；`python tappo.py report`（或双击 `查看战报.bat`）生成一张离线网页，见 [开箱战报](#开箱战报) |
 | 官方更新修复 | Tappo 官方更新卡住时一键完成（见 [Tappo 官方更新时怎么办](#tappo-官方更新时怎么办)） |
 | 体检 | `status` 一条命令看清全局，发现问题直接给出对应的处理命令 |
 
@@ -96,6 +99,7 @@ WuwaTappo（鸣潮 Tappo 桌宠）左右各有一个宝箱，每个 30 分钟冷
 | 安装 / 重装（目录搬家之后） | `安装开机自启.bat` |
 | 看看是不是一切正常 | `查看状态.bat` |
 | 看最近发生了什么 | `查看日志.bat` |
+| 看每天开了什么 | `查看战报.bat` |
 | 重启守护 | `重启守护.bat` |
 | Tappo 官方更新卡住了 | `更新Tappo.bat` |
 | 彻底卸载 | `卸载开机自启.bat` |
@@ -111,6 +115,7 @@ python tappo.py start|stop|restart  启停守护（不动 Tappo）
 python tappo.py status              只读体检，有问题会直接给出对应的处理命令
 python tappo.py log [-n 行数] [-f]  看日志（-f 持续跟踪，Ctrl+C 退出）
 python tappo.py stats [天数]         每天开了多少箱、周期踩得准不准
+python tappo.py report               生成开箱战报网页（每天开了什么）并用浏览器打开
 python tappo.py config [set|unset]  查看 / 修改 config.json
 python tappo.py update              Tappo 官方更新卡住时一键完成（需要点一次 UAC）
 python tappo.py run [--once]        前台运行守护，看实时输出（调试用）
@@ -133,6 +138,28 @@ python tappo.py run [--once]        前台运行守护，看实时输出（调�
 - **永远只有一个守护**：重复启动、计划任务自动重启、看门狗拉起的替代进程，后到的都会自己退出。
 - **目录搬家或改名之后要重新运行一次 `安装开机自启.bat`**：计划任务里记的是绝对路径。
   忘了也不要紧，`status` 会发现任务指向旧目录并提醒你。
+
+## 开箱战报
+
+双击 **`查看战报.bat`**（或运行 `python tappo.py report`），会用浏览器打开一张网页 `tappo_report.html`，内容包括：
+
+- **每日开箱**：最近 30 天每天开了几箱，按稀有度（史诗 / 稀有 / 精良 / 普通）分层
+- **每天开了什么**：每一天开出过的物品、各多少次、哪几次是新增
+- **开出的收集物**：这段时间开出过的每一件（图片、中文名、类型、稀有度、次数、首次得到的日期）
+- **最近的开箱**：一条时间线
+
+几个要点：
+
+- 这是一张**离线网页**：不起服务器、不加载任何第三方脚本。唯一的联网内容是物品图片，它们直接用
+  官方资源服务器上的地址，断网时只是不显示图片。
+- 战报文件生成过一次之后，**守护每次开箱都会自动更新它**——页面开着的话刷新一下就是最新的。
+- "开了几箱"取自守护日志，从装上本工具第一天起就有；"开出的是什么"取自开箱记录，**从 1.1.0 起**才有。
+  所以升级前的日子在战报里只有数量（图里是浅灰色），没有物品。
+- 每次开箱，守护会记下页面自己发出的那条开箱请求的响应（物品名、类型、稀有度）和奖励弹窗
+  （图片、新增还是重复）。物品的中文名靠页面从它自己的资源服务器读一份公开的静态词典。
+  这些都是只读的，Tappo 更新后如果结构变了，战报会如实显示"没认出"，**开箱本身不受影响**。
+- 相关文件都在本目录：`tappo_history.jsonl`（开箱记录，每箱一行）、`tappo_items.json`（物品名称表）。
+  删掉它们只是丢掉历史，守护会从头记。
 
 ## 配置
 
@@ -165,7 +192,7 @@ python tappo.py config unset farm_enable      删掉某一项，回到默认值
 |---|---|---|---|---|
 | 1 | **注册表的一个值** | `HKCU\Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers` 下新增值：`C:\Program Files\WuwaTappo\WuwaTappo.exe` = `RUNASINVOKER`。作用：Tappo 的程序清单要求管理员权限，这个标志让它按普通权限启动——这是调试端口能生效、守护能接管它的前提。只影响 Tappo 这一个程序 | `install` | `uninstall`（如果这个值里还带有你自己的其他兼容性设置，只摘掉 `RUNASINVOKER`，其余保留） |
 | 2 | **一个计划任务** | 名为 `WuwaTappoAutoChest`：当前用户登录时，以普通权限运行 `pythonw.exe <本目录>\tappo_autochest.py`，工作目录是本目录；不限运行时长；失败后每 2 分钟重启、最多 3 次；已在运行时不重复启动 | `install` | `uninstall` |
-| 3 | **本目录里的文件** | `tappo_autochest.log`（运行日志）、`tappo_watch_state.json`（开箱时刻）、`config.json`（可选配置）、`tappo_update.log`（跑过 update 才有）、`tappo_hang_dump.log`（守护卡死才有） | 守护 / `tappo.py` | 删除整个目录 |
+| 3 | **本目录里的文件** | `tappo_autochest.log`（运行日志）、`tappo_watch_state.json`（开箱时刻）、`config.json`（可选配置）、`tappo_history.jsonl` + `tappo_items.json`（开箱记录和物品名称表）、`tappo_report.html`（战报网页，生成过才有）、`tappo_update.log`（跑过 update 才有）、`tappo_hang_dump.log`（守护卡死才有） | 守护 / `tappo.py` | 删除整个目录 |
 
 除此之外它还会**启动和结束一些进程**，范围仅限于：
 
@@ -177,10 +204,14 @@ python tappo.py config unset farm_enable      删掉某一项，回到默认值
 它**只存在于启动 Tappo 的那个 PowerShell 进程里**，随进程传给 Tappo，不写进系统或用户的环境变量。
 
 **只读取、不写入**的东西：Tappo 自己的卸载登记（用来找安装位置）、更新安装器的日志
-（`%TEMP%\WuwaTappoInstaller\installer-shell-debug.log`）、进程列表、计划任务定义。
+（`%TEMP%\WuwaTappoInstaller\installer-shell-debug.log`）、进程列表、计划任务定义；
+另外为了记下开箱内容，会读页面的奖励弹窗、读页面 localStorage 里的资源服务器地址（一个网址），
+并在点击宝箱前后的几秒钟内打开调试连接的 Network 域，只为看页面自己发出的那条开箱请求的响应。
 
-**网络**：只连接本机的 `127.0.0.1:9223` / `[::1]:9223`（桌宠的调试端口）。不向任何其他地址发起连接，
-不上报任何数据——字元入账是 Tappo 自己完成的。
+**网络**：本工具自己只连接本机的 `127.0.0.1:9223` / `[::1]:9223`（桌宠的调试端口），不向任何其他地址
+发起连接，不上报任何数据——字元入账是 Tappo 自己完成的。唯一的例外是取名：记下物品后，会让桌宠页面
+去它自己的资源服务器读一份公开的静态词典（`dict_host.json` → `zh.json`，页面启动时本来就读它），
+不带账号信息。
 
 **它不会做的事**：
 
@@ -238,8 +269,10 @@ Tappo 更新可能改动前端（宝箱按钮的选择器、字元计数接口�
 python tools/scan_bundle.py
 ```
 
-它会拉取新版页面引用的全部 JS，核对守护依赖的 8 个选择器 / 字段是否还在，并统计反自动化检测相关的关键字，
-最后给出结论（只读，不改任何东西）。结论是"8/8 都在"就可以继续用；缺了的话请提 Issue。
+它会拉取新版页面引用的全部 JS，核对守护依赖的 8 个选择器 / 字段、以及战报依赖的 10 个名字（奖励弹窗的结构、
+开箱接口地址和返回的字段、词典的位置）是否还在，并统计反自动化检测相关的关键字，
+最后给出结论（只读，不改任何东西）。结论是"都在"就可以继续用：缺了守护依赖的，守护需要适配；缺了战报依赖的，
+只是战报会记成"没认出"，开箱不受影响。
 反检测关键字里 `devtools` 的命中来自 Vue i18n 的开发钩子和一个构建开关（`is_devtools_hotkeys_build`），
 不是检测逻辑；需要留意的是 `isTrusted`、`webdriver` 这类出现非零计数。
 
@@ -258,6 +291,8 @@ python tools/scan_bundle.py
 | 「Tappo 在运行但调试端口不通」且过一会儿桌宠闪了一下 | 你手动开了 Tappo，守护正在关掉它重新拉起 | 正常，不用处理；以后让守护来开 |
 | 日志长时间不更新、`status` 说守护没在运行 | 守护被结束了 | `python tappo.py start`（或双击 `重启守护.bat`） |
 | `status` 说任务指向别的目录 | 目录搬家/改名了 | `python tappo.py install` |
+| 战报里某一天只有数量、是浅灰色 | 那天还没有记录功能（1.1.0 之前） | 不用处理，之后的日子都有内容 |
+| 战报里写「开了，但没认出内容」或图例里的「开了但没认出」 | Tappo 更新后弹窗结构或接口字段变了 | `python tools/scan_bundle.py` 看缺了什么；开箱不受影响 |
 | `status` 说 `config.json` 有误 | 配置写错，守护拒绝启动 | 按提示改好，`python tappo.py config` 可直接看到每一项，然后 `restart` |
 | 想知道某次失败的真正原因 | — | 打开 `%LOCALAPPDATA%\com.kuro.wuwatappo.cn\logs\Wuwa Tappo.log`（**时间是 UTC**，要 +8 小时），搜 `chests/open`：`network_error=timeout` 是网络问题，`code=10002` 是令牌过期 |
 | 完全重置 | — | `卸载开机自启.bat`，再 `安装开机自启.bat` |
@@ -280,7 +315,7 @@ python tools/scan_bundle.py
 能。它不占用前台，不模拟键鼠，只在后台和本机的 Tappo 页面通信。
 
 **能开多少箱？**
-上限是左右各 48 箱/天（共 96）。`python tappo.py stats 7` 可以看每天的实际情况。
+上限是左右各 48 箱/天（共 96）。`python tappo.py stats 7` 可以看每天的实际情况，`查看战报.bat` 能看每天开了什么。
 
 **关了电脑还会计时吗？**
 不会。它是按"上次开箱时刻 + 30 分钟"本地排程的，关机期间的箱子不补。
@@ -296,11 +331,13 @@ Tappo 本身、它的数据、你的字元都不受影响；之后手动启动 T
 
 ```text
 .
-├── tappo.py                 统一命令行入口：安装 / 卸载 / 启停 / 体检 / 日志 / 统计 / 配置 / 更新
+├── tappo.py                 统一命令行入口：安装 / 卸载 / 启停 / 体检 / 日志 / 统计 / 战报 / 配置 / 更新
 ├── tappo.bat                给双击用的 .bat 调用的分发器（负责找到 Python）
 ├── tappo_autochest.py       守护本体：开箱、攒字元、排程、失败处理、看门狗
+├── rewards.py               开箱奖励：读出"这一箱开了什么"、查物品中文名、写本地记录
+├── report.py                开箱战报：把记录汇成一张离线网页
 ├── cdp.py                   Chrome DevTools 协议客户端（含一个约 150 行的标准库 WebSocket 实现）
-├── 安装开机自启.bat 等 6 个  双击即用的入口，见上面的表格
+├── 安装开机自启.bat 等 7 个  双击即用的入口，见上面的表格
 ├── scripts/                 对系统做实际操作的 PowerShell 脚本
 │   ├── common.ps1             公共函数：找 Python、找 Tappo、找/停守护
 │   ├── daemon.ps1             守护与开机自启任务的管理（register / start / stop / restart / remove）
@@ -314,7 +351,8 @@ Tappo 本身、它的数据、你的字元都不受影响；之后手动启动 T
     └── development.md       原理细节、开发约定、测试说明
 ```
 
-运行后目录里还会多出日志、`tappo_watch_state.json`、可选的 `config.json`，这些都已在 `.gitignore` 里。
+运行后目录里还会多出日志、`tappo_watch_state.json`、开箱记录（`tappo_history.jsonl`、`tappo_items.json`）、
+可选的 `config.json` 和战报网页，这些都已在 `.gitignore` 里。
 
 ## 开发与测试
 
@@ -322,12 +360,13 @@ Tappo 本身、它的数据、你的字元都不受影响；之后手动启动 T
 python tests/run_all.py
 ```
 
-三个测试文件，全部离线，不需要连真实的 Tappo：
+四个测试文件，全部离线，不需要连真实的 Tappo：
 
 | 文件 | 覆盖内容 |
 |---|---|
-| `tests/test_cdp.py` | WebSocket 客户端：帧编解码向量、握手、超时后连接不作废、分片重组、回应 ping、Closing 握手。机器上如果装有第三方库 `websockets`，会多跑一项拿它当服务端的严格对照测试 |
-| `tests/test_failure_policy.py` | 守护的失败处理（掉登录 / 重登 / 网络超时 / 连接异常 / 入账停滞）、配置校验、单实例锁、拉起失败的日志 |
+| `tests/test_cdp.py` | WebSocket 客户端：帧编解码向量、握手、超时后连接不作废、分片重组、回应 ping、Closing 握手、事件缓冲。机器上如果装有第三方库 `websockets`，会多跑一项拿它当服务端的严格对照测试 |
+| `tests/test_report.py` | 开箱奖励：接口响应和弹窗字段的整理、物品中文名的拼法、本地记录文件、战报网页的内容与转义 |
+| `tests/test_failure_policy.py` | 守护的失败处理（掉登录 / 重登 / 网络超时 / 连接异常 / 入账停滞）、开箱记录、配置校验、单实例锁、拉起失败的日志 |
 | `tests/test_scripts.py` | 脚本与命令行的沙箱测试：用临时的任务名、临时注册表键和临时目录把"安装 → 启停 → 配置 → 卸载"真的跑一遍，并核对真实的任务和标志全程没被碰过 |
 
 架构、约定、Tappo 更新后的适配流程见 [docs/development.md](docs/development.md)。
@@ -337,9 +376,10 @@ python tests/run_all.py
 Unofficial automation for **WuwaTappo** (Kuro Games' Wuthering Waves desktop pet, CN version): opens both
 treasure chests the moment their 30-minute cooldown ends and tops up the "字元" currency when it runs low,
 so chests keep opening while you are away (96/day measured, the theoretical maximum).
+It also logs what every chest gave and turns that into an offline **loot report** web page.
 
 - Windows 10/11 + Python 3.8+, **no third-party packages**
-- One entry point: `python tappo.py install|uninstall|start|stop|restart|status|log|stats|config|update|run`
+- One entry point: `python tappo.py install|uninstall|start|stop|restart|status|log|stats|report|config|update|run`
   (plus double-click `.bat` wrappers with Chinese file names)
 - Touches the system in exactly two places — one `HKCU` compatibility-flag value and one scheduled task —
   both reverted by `uninstall`. No admin rights needed (one UAC prompt only in the optional update fixer).

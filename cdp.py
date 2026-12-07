@@ -6,6 +6,7 @@ WebSocket 客户端是自己写的最小实现（_WebSocket）：守护由计划
 文本消息收发，所以不引通用库。
 """
 import base64
+import collections
 import hashlib
 import json
 import os
@@ -42,6 +43,11 @@ def drop_base_cache():
     """应用重启后端口可能换协议族，失败时清缓存让下次重新探测"""
     global _base
     _base = None
+
+
+# 事件缓冲的上限。宠物页面很忙（Tauri 的 IPC 每秒好几次），开着 Network 域时事件也多；
+# 调用方只在开箱前后那一小段里需要它们，取走即清空
+EVENT_BUFFER = 4000
 
 
 def get_targets():
@@ -282,9 +288,12 @@ class CDP:
         self.timeout = timeout
         self._id = 0
         self._ws = _WebSocket(ws_url, timeout)
+        # 调用 call() 期间收到的事件（没有 id 的消息，比如 Network.*）。客户端没有后台线程，
+        # 事件只会在等回应时被读出来，先留在这里，调用方用 take_events() 取
+        self.events = collections.deque(maxlen=EVENT_BUFFER)
 
     def call(self, method, **params):
-        """发一条 CDP 命令并等它的回应；期间收到的其他消息（事件、别的连接的回应）跳过"""
+        """发一条 CDP 命令并等它的回应；期间收到的事件进缓冲，别的连接的回应跳过"""
         self._id += 1
         mid = self._id
         self._ws.send(json.dumps({"id": mid, "method": method, "params": params}))
@@ -298,11 +307,20 @@ class CDP:
                 msg = json.loads(self._ws.recv())
             except socket.timeout:
                 raise TimeoutError(f"{method} 超时") from None
-            if isinstance(msg, dict) and msg.get("id") == mid:
-                if "error" in msg:
-                    raise RuntimeError(f"{method}: {msg['error']}")
-                return msg.get("result", {})
+            if not isinstance(msg, dict) or "id" not in msg:
+                self.events.append(msg)
+                continue
+            if msg["id"] != mid:
+                continue
+            if "error" in msg:
+                raise RuntimeError(f"{method}: {msg['error']}")
+            return msg.get("result", {})
 
+    def take_events(self):
+        """取走缓冲里的全部事件（list），缓冲清空"""
+        out = list(self.events)
+        self.events.clear()
+        return out
     def eval(self, expr, await_promise=False):
         r = self.call("Runtime.evaluate", expression=expr, returnByValue=True, awaitPromise=await_promise)
         if r.get("exceptionDetails"):

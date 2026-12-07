@@ -1,0 +1,482 @@
+# -*- coding: utf-8 -*-
+"""开箱奖励：读出"这一箱开了什么"、查出物品的中文名、把每一次开箱记到本地文件。
+
+数据从哪来（全是只读：不改页面，也不替页面去调接口）：
+  1. 开箱接口的响应。守护点宝箱按钮的那一下，页面自己会请求 api/frontend/chests/open。
+     点击前先打开调试连接的 Network 域，点击后把这一条请求的响应正文取回来——里面有
+     asset_name / asset_type / asset_id / rarity_type，是"开了什么"的权威来源
+  2. 奖励弹窗。.chest-reward-popup 里有物品图片（img.prize-image 的 src）、稀有度和类型
+     （写在 class 上），以及"新角色！/ 重复收集物"标签。弹窗只停留约 2.5 秒，
+     所以点击之后要每 0.4 秒看一眼
+  3. 物品名称词典。页面的 localStorage 里存着资源服务器地址，那上面有一份公开的静态词典
+     （dict_host.json → zh.json）。让页面自己 fetch 一份回来（页面启动时本来就读它），
+     不带任何账号信息。名称的拼法和页面自己的 resolve*DisplayName 一致
+
+Tappo 更新后这些名字/结构可能会变。任何一步拿不到，都只是把这一箱记成"未识别"，
+不影响开箱本身。
+
+写出的文件都在本目录：
+  tappo_history.jsonl   每次开箱一行：{"ts": 时刻, "side": "left|right", "item": 物品键或 null, "new": true/false/null}
+  tappo_items.json      见过的物品：名称、类型、稀有度、图片地址（物品键 → 信息），以及图片路径 → 物品键的对照
+"""
+import base64
+import json
+import os
+import re
+import time
+import urllib.parse
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+HISTORY_FILE = HERE / "tappo_history.jsonl"
+ITEMS_FILE = HERE / "tappo_items.json"
+
+OPEN_API_MARK = "/chests/open"       # 开箱接口地址里的一段
+RARITIES = ("common", "uncommon", "rare", "epic")
+# 接口/弹窗里的类型写法 → 三种基本类型
+TYPE_ALIASES = {
+    "character_skin": "character_skin", "character_skin_atlas": "character_skin",
+    "accessory": "accessory", "accessory_atlas": "accessory",
+    "emote": "emote", "emote_atlas": "emote",
+}
+TYPE_LABELS = {"character_skin": "角色", "accessory": "配件", "emote": "表情"}
+RARITY_LABELS = {"common": "普通", "uncommon": "精良", "rare": "稀有", "epic": "史诗"}
+NAME_JOIN = "・"                     # 页面用「・」连接角色名和系列/表情名
+
+POPUP_JS = r"""
+(() => {
+  const el = document.querySelector('.chest-reward-popup');
+  if (!el) return null;
+  const img = el.querySelector('img.prize-image');
+  const label = el.querySelector('.chest-reward-popup__label');
+  const prefix = 'chest-reward-popup--';
+  const marks = String(el.className || '').split(/\s+/)
+    .filter(c => c.startsWith(prefix)).map(c => c.slice(prefix.length));
+  const rarities = ['common', 'uncommon', 'rare', 'epic'];
+  return {
+    src: img ? (img.getAttribute('src') || '') : '',
+    rarity: marks.find(c => rarities.indexOf(c) >= 0) || null,
+    type: marks.find(c => rarities.indexOf(c) < 0) || null,
+    label: label ? label.textContent.trim() : '',
+    isNew: label ? label.classList.contains('chest-reward-popup__label--new-type') : null,
+  };
+})()
+"""
+
+DICT_JS = r"""
+(async () => {
+  const getJson = async (u) => {
+    const r = await fetch(u, {cache: 'no-store'});
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    return r.json();
+  };
+  try {
+    let host = '';
+    try { host = String(localStorage.getItem('appearance_dict_assets_host_v1') || '').trim().replace(/\/+$/, ''); } catch (e) {}
+    if (!host) return {ok: false, error: '页面里没有资源服务器地址'};
+    const bust = (u) => u + (u.includes('?') ? '&' : '?') + 'v=' + Date.now();
+    const index = await getJson(bust(host + '/app/json-host/dict_host.json'));
+    const url = index && index.url && index.url.zh;
+    if (!url) return {ok: false, error: '词典索引里没有中文'};
+    const dict = await getJson(url);
+    const pick = (o) => (o && typeof o === 'object' && !Array.isArray(o)) ? o : {};
+    return {ok: true, url: url, character: pick(dict.character), series: pick(dict.series),
+            accessory: pick(dict.accessory), emote: pick(dict.emote)};
+  } catch (e) { return {ok: false, error: String((e && e.message) || e)}; }
+})()
+"""
+
+
+# ---------------------------------------------------------------------------
+# 把接口响应、弹窗两边的信息整理成统一的形式
+# ---------------------------------------------------------------------------
+def _norm_type(value):
+    return TYPE_ALIASES.get((value or "").strip().lower())
+
+
+def _norm_rarity(value):
+    r = (value or "").strip().lower()
+    return r or None
+
+
+def _norm_name(value):
+    """接口里的 asset_name：去掉扩展名、统一小写，当作物品键的一部分"""
+    return re.sub(r"\.png$", "", (value or "").strip(), flags=re.I).lower()
+
+
+def normalize_api(api):
+    """开箱接口的响应（data 部分）→ {key, type, name, rarity}；缺关键字段返回 None"""
+    if not isinstance(api, dict):
+        return None
+    typ = _norm_type(api.get("asset_type"))
+    name = _norm_name(api.get("asset_name"))
+    if not typ or not name:
+        return None
+    out = {"key": f"{typ}:{name}", "type": typ, "name": name, "rarity": _norm_rarity(api.get("rarity_type"))}
+    if isinstance(api.get("asset_id"), int) and not isinstance(api["asset_id"], bool):
+        out["id"] = api["asset_id"]
+    return out
+
+
+def image_path(url):
+    """图片地址 → 去掉协议、域名、查询串的路径（同一个物品这个路径不变）"""
+    try:
+        path = (urllib.parse.urlsplit(url or "").path or "").strip("/")
+    except ValueError:
+        return ""
+    return path.lower()
+
+
+def normalize_popup(popup):
+    """弹窗快照 → {path, src, type, rarity, new, key}；什么都没有返回 None"""
+    if not isinstance(popup, dict):
+        return None
+    path = image_path(popup.get("src"))
+    typ = _norm_type(popup.get("type"))
+    rarity = _norm_rarity(popup.get("rarity"))
+    label = popup.get("label").strip() if isinstance(popup.get("label"), str) else ""
+    if not path and not typ and not rarity and not label:
+        return None
+    return {"path": path, "src": popup.get("src") or "", "type": typ, "rarity": rarity,
+            "new": bool(popup.get("isNew")) if label else None,
+            "key": f"img:{path}" if path else None}
+
+
+def read_popup(cdp):
+    """读一眼奖励弹窗（没有弹窗返回 None）。读失败也返回 None：奖励是顺手记的，不能连累开箱"""
+    try:
+        snap = cdp.eval(POPUP_JS)
+    except Exception:
+        return None
+    return snap if isinstance(snap, dict) else None
+
+
+class OpenCapture:
+    """围绕一次点击收集开箱接口的响应。用法：start() → （点击）→ 每读一次页面 poll() 一次
+    → stop()。Network 域只在开箱的这一小段里开着：宠物页面很忙（Tauri 的 IPC 每秒好几次），
+    常开着事件太多。任何一步出错都只是收集不到，不往外抛"""
+
+    def __init__(self, cdp):
+        self.cdp = cdp
+        self.ids = {}           # requestId → "sent" / "done" / "failed" / "read"
+        self.data = None        # 第一条成功响应里的奖励字段
+        self.enabled = False
+
+    def _call(self, method, **params):
+        try:
+            return self.cdp.call(method, **params)
+        except Exception:
+            return None
+
+    def start(self):
+        if self._call("Network.enable", maxTotalBufferSize=4_000_000, maxResourceBufferSize=1_000_000) is None:
+            self.enabled = False
+            return False
+        self.enabled = True
+        self.discard()
+        return True
+
+    def discard(self):
+        try:
+            self.cdp.take_events()
+        except Exception:
+            pass
+
+    def poll(self):
+        """把调试连接里攒下的事件取出来看一眼：开箱接口的响应落地了就取回正文。返回奖励字段或 None"""
+        if not self.enabled:
+            return None
+        try:
+            events = self.cdp.take_events()
+        except Exception:
+            return None
+        for ev in events:
+            if not isinstance(ev, dict):
+                continue
+            method, p = ev.get("method"), ev.get("params") or {}
+            if method == "Network.requestWillBeSent":
+                url = (p.get("request") or {}).get("url") or ""
+                if OPEN_API_MARK in url and p.get("requestId") not in self.ids:
+                    self.ids[p["requestId"]] = "sent"
+            elif method in ("Network.loadingFinished", "Network.loadingFailed"):
+                if self.ids.get(p.get("requestId")) == "sent":
+                    self.ids[p["requestId"]] = "done" if method == "Network.loadingFinished" else "failed"
+        for rid, state in list(self.ids.items()):
+            if state != "done":
+                continue
+            self.ids[rid] = "read"
+            body = self._call("Network.getResponseBody", requestId=rid) or {}
+            text = body.get("body") or ""
+            if body.get("base64Encoded"):
+                text = base64.b64decode(text).decode("utf-8", errors="replace")
+            data = parse_open_response(text)
+            if data and self.data is None:
+                self.data = data
+        return self.data
+
+    def stop(self):
+        if self.enabled:
+            self._call("Network.disable")
+            self.enabled = False
+        self.discard()
+
+
+def parse_open_response(text):
+    """开箱接口的响应正文 → 奖励字段（dict）；不是开箱成功的响应返回 None。
+    只留和奖励有关的几个字段，其余一律丢掉"""
+    try:
+        obj = json.loads(text)
+    except (TypeError, ValueError):
+        return None
+    data = obj.get("data") if isinstance(obj, dict) else None
+    if not isinstance(data, dict):
+        return None
+    if obj.get("code") not in (0, "0", None, 200, "200", "success"):
+        return None
+    out = {}
+    for src, dst in (("asset_name", "asset_name"), ("asset_type", "asset_type"),
+                     ("asset_id", "asset_id"), ("rarity_type", "rarity_type"),
+                     ("click_consume", "click_consume")):
+        v = data.get(src)
+        if isinstance(v, (str, int, float)) and not isinstance(v, bool):
+            out[dst] = v
+    return out if normalize_api(out) else None
+
+
+# ---------------------------------------------------------------------------
+# 物品名称词典
+# ---------------------------------------------------------------------------
+def _sanitize(value):
+    """和页面一样清洗词典里的值：占位符 {Cus:Ipt,...PC=xx...} 换成 xx，其余占位符删掉"""
+    v = value.strip()
+    if v.lower() in ("null", "undefined"):
+        return ""
+    v = re.sub(r"\{Cus:Ipt,[^}]*?PC=([^ }]+)[^}]*\}", r"\1", v)
+    return re.sub(r"\{Cus:Ipt,[^}]+\}", "", v).strip()
+
+
+class Names:
+    """物品名称词典。ensure() 没加载成功时一小时之内不再试，免得离线时每次开箱都白等"""
+
+    RETRY_SEC = 3600
+
+    def __init__(self):
+        self.sections = None
+        self.failed_at = 0.0
+        self.last_error = ""
+
+    def ready(self):
+        return self.sections is not None
+
+    def ensure(self, cdp, now=None):
+        """需要取名时调用：词典还没加载就加载一次。返回 self（没加载成功时 ready() 为假）"""
+        if self.sections is not None:
+            return self
+        now = time.time() if now is None else now
+        if self.failed_at and now - self.failed_at < self.RETRY_SEC:
+            return self
+        self.failed_at = now
+        try:
+            res = cdp.eval(DICT_JS, await_promise=True)
+        except Exception as e:
+            self.last_error = str(e)[:200]
+            return self
+        if not isinstance(res, dict) or not res.get("ok"):
+            self.last_error = str(res.get("error") if isinstance(res, dict) else "页面没有返回词典")[:200]
+            return self
+        self.sections = {}
+        for name in ("character", "series", "accessory", "emote"):
+            section = res.get(name)
+            self.sections[name] = ({k: _sanitize(v) for k, v in section.items()
+                                    if isinstance(k, str) and isinstance(v, str)}
+                                   if isinstance(section, dict) else {})
+        self.last_error = ""
+        return self
+
+    def lookup(self, section, name):
+        """词典里查一个键：原样查不到，就换一种扩展名写法再查（同页面的 dictLookupByAssetName）"""
+        table = (self.sections or {}).get(section) or {}
+        n = (name or "").strip()
+        if not n:
+            return ""
+        if table.get(n):
+            return table[n]
+        stem = re.sub(r"\.png$", "", n, flags=re.I)
+        if stem != n:
+            return table.get(stem, "")          # 传进来的是带 .png 的：试去掉扩展名
+        return table.get(n + ".png", "")        # 传进来的是不带 .png 的：试加上
+
+    def _role_name(self, role_id):
+        return self.lookup("character", role_id)
+
+    def display_name(self, asset_type, asset_name):
+        """物品的类型和 asset_name → 页面上显示的中文名；查不到返回空串"""
+        typ = _norm_type(asset_type)
+        n = (asset_name or "").strip()
+        if not typ or not n or not self.sections:
+            return ""
+        stem = re.sub(r"\.png$", "", n, flags=re.I)
+        direct = self.lookup(typ if typ != "character_skin" else "character", n)
+        if direct:
+            return direct
+        if typ == "character_skin":
+            m = re.match(r"^role_(\d+)_(\d+)$", stem, re.I)
+            if m:
+                return NAME_JOIN.join(p for p in (self._role_name(m.group(1)),
+                                                  self.lookup("series", m.group(2))) if p)
+        elif typ == "accessory":
+            m = re.match(r"^accessory_(\d+)$", stem, re.I)
+            if m:
+                return self.lookup("accessory", m.group(1))
+        else:
+            m = re.match(r"^emote_(\d+)_([a-z0-9]+)$", stem, re.I)
+            if m:
+                return NAME_JOIN.join(p for p in (self._role_name(m.group(1)),
+                                                  self.lookup("emote", m.group(2))) if p)
+        return ""
+
+
+_names = Names()
+
+
+def names():
+    return _names
+
+
+# ---------------------------------------------------------------------------
+# 本地文件：物品登记表、开箱历史
+# ---------------------------------------------------------------------------
+def empty_registry():
+    return {"v": 1, "items": {}, "alias": {}}
+
+
+def load_registry(path=None):
+    """读物品登记表。文件不存在或是坏文件都返回一份空的（调用方随后会重写它）"""
+    path = Path(path) if path else ITEMS_FILE
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return empty_registry()
+    except (OSError, ValueError):
+        return empty_registry()
+    if not isinstance(data, dict) or not isinstance(data.get("items"), dict):
+        return empty_registry()
+    data.setdefault("alias", {})
+    if not isinstance(data["alias"], dict):
+        data["alias"] = {}
+    return data
+
+
+def save_registry(registry, path=None):
+    """先写临时文件再替换，写到一半断电也不会留下半个文件"""
+    path = Path(path) if path else ITEMS_FILE
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(registry, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def append_record(record, path=None):
+    """往历史文件追加一行。落盘后再返回（fsync）：守护随时可能被结束或断电"""
+    path = Path(path) if path else HISTORY_FILE
+    with open(path, "a", encoding="utf-8", newline="\n") as f:
+        f.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def load_history(path=None):
+    """读出全部开箱记录（坏行、不认识的行跳过），按时间先后排序"""
+    path = Path(path) if path else HISTORY_FILE
+    out = []
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if (isinstance(rec, dict) and isinstance(rec.get("ts"), (int, float))
+                        and rec.get("side") in ("left", "right")):
+                    out.append(rec)
+    except FileNotFoundError:
+        return []
+    out.sort(key=lambda r: r["ts"])
+    return out
+
+
+def describe(key, registry=None, new=None):
+    """物品键 → 给日志和命令行看的一句话，例如「阿布（配件・稀有・重复收集）」"""
+    label = "未识别"
+    tags = []
+    if key:
+        item = ((registry or {}).get("items") or {}).get(key) or {}
+        label = item.get("name") or key
+        if item.get("type") in TYPE_LABELS:
+            tags.append(TYPE_LABELS[item["type"]])
+        if item.get("rarity") in RARITY_LABELS:
+            tags.append(RARITY_LABELS[item["rarity"]])
+    if new is True:
+        tags.append("新增")
+    elif new is False:
+        tags.append("重复收集")
+    return label + (f"（{'・'.join(tags)}）" if tags else "")
+
+
+def record_opening(cdp, side, api=None, popup=None, ts=None,
+                   history_path=None, registry_path=None, dictionary=None):
+    """开箱成功后调用：把这一箱开了什么记进历史文件，并补全物品登记表。
+    返回 (给日志看的一句话, 出错说明或 None, 这一条记录或 None)。
+    这个函数在开箱流程里只做"顺手一记"，所以除了磁盘写入，内部不出错也不多等"""
+    ts = time.time() if ts is None else ts
+    record = {"ts": round(float(ts), 3), "side": side, "item": None, "new": None}
+    try:
+        a = normalize_api(api)
+        p = normalize_popup(popup)
+        registry = load_registry(registry_path)
+        items, alias = registry["items"], registry["alias"]
+        path = p.get("path") if p else None
+        if a:
+            key = a["key"]
+            if path:
+                old = alias.get(path)
+                if old and old != key and old.startswith("img:") and old in items:
+                    # 之前只在弹窗里见过它（记成了 img:…）：把那条临时记录并进正式条目
+                    entry = items.setdefault(key, {})
+                    for field in ("image", "type", "rarity"):
+                        if items[old].get(field) and not entry.get(field):
+                            entry[field] = items[old][field]
+                    entry["first"] = min(entry.get("first", ts), items[old].get("first", ts))
+                    del items[old]
+                alias[path] = key
+        elif path and path in alias:
+            key = alias[path]                # 接口没抓到，但这张图片之前见过
+        else:
+            key = p.get("key") if p else None
+        new = p["new"] if p else None
+        if key:
+            item = items.setdefault(key, {})
+            # 只补空缺，不用新读到的覆盖已有的（名称、图片一旦有了就不会变）
+            for src, dst in (("src", "image"), ("type", "type"), ("rarity", "rarity")):
+                if p and p.get(src) and not item.get(dst):
+                    item[dst] = p[src]
+            if a and a.get("rarity") and not item.get("rarity"):
+                item["rarity"] = a["rarity"]
+            if a and a.get("id"):
+                item.setdefault("id", a["id"])
+            item.setdefault("first", record["ts"])
+            if path:
+                alias.setdefault(path, key)
+            if a and not item.get("name"):
+                dictionary = dictionary if dictionary is not None else names()
+                name = dictionary.ensure(cdp).display_name(a["type"], a["name"]) if dictionary else ""
+                if name:
+                    item["name"] = name
+            save_registry(registry, registry_path)
+        record["item"], record["new"] = key, new
+        append_record(record, history_path)
+        return describe(key, registry, new), None, record
+    except Exception as e:
+        return "未记录", f"写开箱记录失败：{e!r}", None

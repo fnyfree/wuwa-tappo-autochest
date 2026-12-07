@@ -1,6 +1,6 @@
 @echo off
 rem Command dispatcher for tappo.py: finds Python, then runs the requested command.
-rem   tappo.bat install ^| uninstall ^| start ^| stop ^| restart ^| status ^| log ^| stats ^| config ^| update ^| run
+rem   tappo.bat install ^| uninstall ^| start ^| stop ^| restart ^| status ^| log ^| stats ^| report ^| config ^| update ^| run
 rem The double-click .bat files next to this one call into it. ASCII-only file: cmd.exe parses
 rem .bat as ANSI/GBK and garbles UTF-8 text.
 rem Tries "python" first (python.org installer with "Add python.exe to PATH" ticked), then the

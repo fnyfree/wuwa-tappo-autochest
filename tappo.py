@@ -7,6 +7,7 @@
     python tappo.py status              只读体检，有问题会直接给出对应的处理命令
     python tappo.py log [-n 行数] [-f]  看日志（-f 持续跟踪，Ctrl+C 退出）
     python tappo.py stats [天数]         每天开了多少箱、周期踩得准不准
+    python tappo.py report               生成开箱战报网页（每天开了什么）并用浏览器打开
     python tappo.py config [set|unset]  查看 / 修改 config.json
     python tappo.py update              Tappo 官方更新卡住时一键完成（需要点一次 UAC）
     python tappo.py run [--once]        前台运行守护，看实时输出（调试用）
@@ -32,7 +33,7 @@ if os.name != "nt":
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 TASK_NAME = "WuwaTappoAutoChest"
 # RUNASINVOKER 兼容性标志：WuwaTappo.exe 的清单要求管理员权限，提权启动会丢掉调试端口、守护也管不了它。
 # 这个标志让它按普通权限启动。这是本工具对系统的两处改动之一（另一处是开机自启任务）
@@ -505,6 +506,28 @@ def cmd_config(args):
     return 1 if err else 0
 
 
+def cmd_report(args):
+    """生成开箱战报（一个离线网页），默认顺手用浏览器打开"""
+    import report
+    path, data = report.generate()
+    ok(f"战报已生成：{path}")
+    if data["has_data"]:
+        total, today = data["total"], data["today"]
+        info(f"     近 {len(data['per_day'])} 天开箱 {total['chests']} 箱"
+             + (f'，新增收集物 {total["new"]}' if total["new"] else "")
+             + f'；今天 {today["total"]} 箱')
+        if not total["recorded"]:
+            info("     守护还没记下过开箱内容（记录功能要守护重启一次才生效）：python tappo.py restart")
+    else:
+        info("     还没有开箱记录：守护开过箱之后才有内容")
+    if not args.no_open:
+        try:
+            report.open_report(path)
+        except OSError as e:
+            warn(f"没能自动打开浏览器（直接双击上面这个文件即可）：{e}")
+    return 0
+
+
 def parse_config_value(text):
     low = text.strip().lower()
     if low in ("true", "yes", "on"):
@@ -564,6 +587,9 @@ def main(argv=None):
     p = sub.add_parser("stats", help="统计每天的开箱情况")
     p.add_argument("days", type=int, nargs="?", default=7, metavar="天数", help="最近多少天（默认 7）")
     p.set_defaults(func=cmd_stats)
+    p = sub.add_parser("report", help="生成开箱战报网页（每天开了什么），并用浏览器打开")
+    p.add_argument("--no-open", action="store_true", help="只生成，不打开浏览器")
+    p.set_defaults(func=cmd_report)
     p = sub.add_parser("config", help="查看 / 修改 config.json")
     p.add_argument("action", nargs="?", choices=["set", "unset"], help="set 需要再跟「键 值」，unset 跟「键」")
     p.add_argument("key", nargs="?", help="配置项名称，见 python tappo.py config")

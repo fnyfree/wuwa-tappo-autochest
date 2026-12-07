@@ -1,0 +1,448 @@
+# -*- coding: utf-8 -*-
+"""开箱战报：把开箱记录汇成一张网页。
+
+不起服务器、不加载任何第三方资源：生成的是一个离线的 HTML 文件（tappo_report.html），
+双击或 python tappo.py report 就能看。唯一的联网内容是物品图片——直接用官方资源服务器
+上的地址，断网时只是不显示图片。
+
+数据来源：
+  tappo_history.jsonl    每次开箱开了什么（rewards.record_opening 写的）
+  tappo_items.json       物品的名称/类型/稀有度/图片
+  tappo_autochest.log    守护日志里的「开箱成功」行。记录功能是 1.1.0 才有的，
+                         在那之前只有日志里有每天开了几箱
+"""
+import html
+import os
+import re
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import rewards
+
+HERE = Path(__file__).resolve().parent
+REPORT_FILE = HERE / "tappo_report.html"
+LOG_FILE = HERE / "tappo_autochest.log"
+DAYS = 30                       # 战报覆盖最近多少天（含今天）
+COST_PER_CHEST = 1000           # 开一箱消耗的字元（与守护的 CLICK_COST 一致）
+MAX_PER_DAY = 96                # 左右各 48 箱的理论上限，当纵轴刻度用
+LOG_READ_LIMIT = 30 * 1024 * 1024     # 日志只读末尾这么多：足够覆盖 30 天，老日志再大也不拖慢
+OPEN_RE = re.compile(r"^\[(\d{4}-\d{2}-\d{2}) \d{2}:\d{2}:\d{2}\] 开箱成功\[(left|right)\]")
+OPEN_MARK = "开箱成功[".encode("utf-8")      # 日志按字节读，先用字节筛行再解码（日志有几十 MB）
+WEEKDAYS = ("一", "二", "三", "四", "五", "六", "日")
+RARITIES = ("epic", "rare", "uncommon", "common")
+RARITY_RANK = {r: i for i, r in enumerate(RARITIES)}
+MAX_CHIPS = 12                  # 每天的物品一栏先显示多少种，其余折叠
+TIMELINE_ROWS = 60
+
+
+def esc(value):
+    return html.escape(str(value if value is not None else ""), quote=True)
+
+
+def day_of(ts):
+    try:
+        return datetime.fromtimestamp(ts).date()
+    except (OverflowError, OSError, ValueError):      # 时间戳离谱（文件被改坏）：当作窗口外
+        return None
+
+
+def rarity_of(info):
+    return info.get("rarity") if info.get("rarity") in RARITY_RANK else None
+
+
+# ---------------------------------------------------------------------------
+# 汇总
+# ---------------------------------------------------------------------------
+def log_counts(days, log_file=None):
+    """从守护日志里数出每天开了几箱：{date: {"left": n, "right": n}}，只数 days 里的日子"""
+    wanted = set(days)
+    out = {}
+    try:
+        path = Path(log_file) if log_file else LOG_FILE
+        size = path.stat().st_size
+        with open(path, "rb") as f:
+            if size > LOG_READ_LIMIT:
+                f.seek(size - LOG_READ_LIMIT)
+                f.readline()                      # 丢掉开头可能被截断的半行
+            for raw in f:
+                if OPEN_MARK not in raw:
+                    continue
+                m = OPEN_RE.match(raw.decode("utf-8", errors="replace"))
+                if not m:
+                    continue
+                d = datetime.strptime(m.group(1), "%Y-%m-%d").date()
+                if d in wanted:
+                    cell = out.setdefault(d, {"left": 0, "right": 0})
+                    cell[m.group(2)] += 1
+    except OSError:
+        return {}
+    return out
+
+
+def build(history, registry, counts, now=None, days=DAYS):
+    """把开箱记录、物品表、日志计数汇成一份可以直接画的数据"""
+    today = now or datetime.now()
+    start = (today - timedelta(days=days - 1)).date()
+    days_list = [start + timedelta(days=i) for i in range(days)]
+    items = (registry or {}).get("items") or {}
+    alias = (registry or {}).get("alias") or {}
+
+    def resolve(key):
+        # 只在弹窗里见过的物品记成 img:<图片路径>；后来查到它是谁时，alias 里有对照
+        if isinstance(key, str) and key.startswith("img:") and key[4:] in alias:
+            return alias[key[4:]]
+        return key if isinstance(key, str) and key else None
+
+    def info_of(key):
+        item = dict(items.get(key) or {})
+        if not item.get("type") and ":" in key and not key.startswith("img:"):
+            item["type"] = key.split(":", 1)[0]
+        return item
+
+    by_day = {}
+    for r in history:
+        d = day_of(r.get("ts"))
+        if d is not None and start <= d <= days_list[-1]:
+            by_day.setdefault(d, []).append(r)       # 窗口之外的记录不参与任何统计
+    history = [r for recs in by_day.values() for r in recs]
+
+    agg = {}          # 物品键 → 这段时间里的合计（entry）
+    per_day = []
+    total = {"chests": 0, "left": 0, "right": 0, "recorded": 0, "identified": 0, "new": 0,
+             "rarity": {}, "first_record": None}
+    for d in days_list:
+        recs = by_day.get(d, [])
+        hist_left = sum(1 for r in recs if r["side"] == "left")
+        log = counts.get(d) or {}
+        cell = {"date": d, "records": recs, "items": [], "new": 0, "rarity": {},
+                "left": max(log.get("left", 0), hist_left),
+                "right": max(log.get("right", 0), len(recs) - hist_left)}
+        cell["total"] = cell["left"] + cell["right"]
+        seen = {}
+        for r in recs:
+            key = resolve(r.get("item"))
+            if key is None:
+                continue                      # 开了，但没认出内容
+            total["identified"] += 1
+            is_new = r.get("new") is True
+            g = agg.get(key)
+            if g is None:
+                g = agg[key] = {"item": {"key": key, "info": info_of(key)}, "count": 0, "new": 0,
+                                "first": r["ts"], "last": r["ts"]}
+            g["count"] += 1
+            g["new"] += 1 if is_new else 0
+            g["first"], g["last"] = min(g["first"], r["ts"]), max(g["last"], r["ts"])
+            s = seen.get(key)
+            if s is None:
+                s = seen[key] = {"item": g["item"], "count": 0, "new": 0, "first": r["ts"]}
+            s["count"] += 1
+            s["new"] += 1 if is_new else 0
+            if is_new:
+                cell["new"] += 1
+                total["new"] += 1
+            rarity = rarity_of(g["item"]["info"])
+            if rarity:
+                cell["rarity"][rarity] = cell["rarity"].get(rarity, 0) + 1
+                total["rarity"][rarity] = total["rarity"].get(rarity, 0) + 1
+        cell["items"] = sorted(seen.values(), key=lambda s: (-s["new"], RARITY_RANK.get(rarity_of(s["item"]["info"]), 9),
+                                                             -s["count"], s["first"]))
+        per_day.append(cell)
+        total["chests"] += cell["total"]
+        total["left"] += cell["left"]
+        total["right"] += cell["right"]
+        total["recorded"] += len(recs)
+        if recs:
+            first = min(r["ts"] for r in recs)
+            total["first_record"] = first if total["first_record"] is None else min(total["first_record"], first)
+    for g in agg.values():
+        g["item"]["label"] = g["item"]["info"].get("name") or g["item"]["key"]
+    ordered = sorted(agg.values(), key=lambda g: (-(g["new"] > 0), RARITY_RANK.get(rarity_of(g["item"]["info"]), 9),
+                                                  -g["count"], g["first"]))
+    timeline = sorted(history, key=lambda r: r["ts"], reverse=True)[:TIMELINE_ROWS]
+    return {
+        "now": today, "days": days_list, "per_day": per_day, "total": total, "items": ordered,
+        "distinct": len(agg), "today": per_day[-1], "timeline": timeline, "alias": alias, "items_map": items,
+        "has_data": bool(history) or any(c["total"] for c in per_day),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 网页
+# ---------------------------------------------------------------------------
+CSS = """
+:root {color-scheme: light dark;
+  --bg:#f5f6f8; --card:#ffffff; --text:#1c2230; --muted:#69707d; --line:#e3e6eb; --accent:#3b82f6;
+  --common:#3fa974; --uncommon:#3f8ae0; --rare:#9a6ae0; --epic:#dfa62e; --unknown:#a3aab5; --none:#d7dbe1;}
+@media (prefers-color-scheme: dark) {:root {
+  --bg:#0e1116; --card:#161a21; --text:#e5e8ee; --muted:#8b94a3; --line:#262c37; --none:#2a313c;}}
+* {box-sizing:border-box}
+body {margin:0; background:var(--bg); color:var(--text);
+  font:15px/1.6 "Segoe UI","Microsoft YaHei UI","Microsoft YaHei",system-ui,sans-serif;}
+main {max-width:1100px; margin:0 auto; padding:28px 20px 64px;}
+h1 {font-size:26px; margin:0 0 4px;}
+h2 {font-size:18px; margin:36px 0 12px; padding-left:10px; border-left:4px solid var(--accent);}
+.sub {color:var(--muted); margin:0; font-size:13px;}
+.cards {display:grid; grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); gap:12px; margin-top:22px;}
+.card {background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px 18px;}
+.card .num {font-size:30px; font-weight:700; line-height:1.2; font-variant-numeric:tabular-nums;}
+.card .lbl {color:var(--muted); font-size:13px;}
+.card .hint {font-size:12px; color:var(--muted); margin-top:6px;}
+.card.today {border-color:var(--accent);}
+.panel {background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px 16px;}
+svg {width:100%; height:auto; display:block;}
+svg text {fill:var(--muted); font-size:11px;}
+.legend {display:flex; flex-wrap:wrap; gap:6px 18px; font-size:13px; color:var(--muted); margin:10px 2px 0;}
+.legend i {display:inline-block; width:11px; height:11px; border-radius:3px; margin-right:6px; vertical-align:-1px;}
+table {width:100%; border-collapse:collapse; font-size:14px;}
+th, td {padding:9px 8px; border-bottom:1px solid var(--line); text-align:left; vertical-align:top;}
+th {color:var(--muted); font-weight:600; font-size:13px; white-space:nowrap;}
+td.n {font-variant-numeric:tabular-nums; white-space:nowrap;}
+tr.today td {background:rgba(59,130,246,.07);}
+.chips {display:flex; flex-wrap:wrap; gap:6px; max-width:560px;}
+.chip {display:inline-flex; align-items:center; gap:5px; padding:2px 9px 2px 3px; border-radius:999px;
+  font-size:12.5px; border:1px solid var(--line); background:var(--bg); white-space:nowrap;}
+.chip img {width:20px; height:20px; border-radius:50%; object-fit:cover;}
+.chip img.off {display:none;}
+.chip.new {border-color:var(--epic);}
+.chip.r-common {border-color:var(--common);} .chip.r-uncommon {border-color:var(--uncommon);}
+.chip.r-rare {border-color:var(--rare);} .chip.r-epic {border-color:var(--epic);}
+.chip b {font-weight:600;}
+.mini {display:inline-flex; height:9px; width:84px; border-radius:5px; overflow:hidden; background:var(--none); vertical-align:middle;}
+.mini i {display:block; height:100%;}
+details {font-size:12.5px; color:var(--muted); margin-top:4px;}
+summary {cursor:pointer;}
+.grid {display:grid; grid-template-columns:repeat(auto-fill,minmax(230px,1fr)); gap:10px;}
+.item {display:flex; align-items:center; gap:12px; background:var(--card); border:1px solid var(--line);
+  border-left-width:4px; border-radius:12px; padding:10px 12px;}
+.item .thumb {width:56px; height:56px; flex:none; border-radius:12px; background:var(--bg); overflow:hidden;}
+.item img {width:100%; height:100%; object-fit:contain;}
+.item img.off {display:none;}
+.item .name {font-weight:600; overflow-wrap:anywhere;}
+.item .sub {font-size:12px; margin-top:2px;}
+.item .num {font-size:12.5px; color:var(--muted); margin-top:2px; font-variant-numeric:tabular-nums;}
+.badge {display:inline-block; font-size:11px; line-height:1.5; padding:0 6px; border-radius:6px; margin-left:4px;
+  color:#fff; vertical-align:2px;}
+.badge.new {background:var(--epic);}
+ol.timeline {list-style:none; margin:0; padding:0;}
+ol.timeline li {display:flex; align-items:center; gap:12px; padding:7px 4px; border-bottom:1px solid var(--line); font-size:14px;}
+ol.timeline .t {color:var(--muted); font-variant-numeric:tabular-nums; width:88px; flex:none;}
+ol.timeline .side {width:20px; flex:none; color:var(--muted);}
+.item.r-common {border-left-color:var(--common);} .item.r-uncommon {border-left-color:var(--uncommon);}
+.item.r-rare {border-left-color:var(--rare);} .item.r-epic {border-left-color:var(--epic);}
+footer {color:var(--muted); font-size:12.5px; margin-top:44px; line-height:1.8;}
+.empty {padding:28px 16px; text-align:center; color:var(--muted);}
+"""
+
+
+def _img(src):
+    """物品图片：地址来自官方资源服务器。加载失败就不占地方（断网、地址过期）"""
+    if not src:
+        return ""
+    return (f'<img src="{esc(src)}" alt="" loading="lazy" referrerpolicy="no-referrer" '
+            'onerror="this.classList.add(\'off\')">')
+    # 标签本身没有 class，onerror 里加的 off 靠 .chip img.off / .item img.off 生效
+
+
+def _chip(entry):
+    info = entry["item"]["info"]
+    rarity = rarity_of(info)
+    new = entry["new"] > 0
+    tip = "・".join(x for x in (rewards.TYPE_LABELS.get(info.get("type")), rewards.RARITY_LABELS.get(rarity),
+                                "新增" if new else "重复收集") if x)
+    return (f'<span class="chip{(" new" if new else "") + (" r-" + rarity if rarity else "")}" title="{esc(tip)}">'
+            f'{_img(info.get("image"))}{esc(entry["item"]["label"])} <b>×{entry["count"]}</b></span>')
+
+
+def _segments(cell):
+    """一天的开箱按来源拆成几段：(数量, 颜色, 名字)，从下往上画"""
+    parts = [(cell["rarity"][r], f"var(--{r})", rewards.RARITY_LABELS[r])
+             for r in reversed(RARITIES) if cell["rarity"].get(r)]
+    unknown = len(cell["records"]) - sum(cell["rarity"].values())
+    if unknown > 0:
+        parts.append((unknown, "var(--unknown)", "没认出"))
+    missing = cell["total"] - len(cell["records"])
+    if missing > 0:
+        parts.append((missing, "var(--none)", "未记录内容"))
+    return parts
+
+
+def _chart(per_day):
+    width, height = 1000, 240
+    left, top, bottom = 40, 12, 30
+    plot_w, plot_h = width - left - 12, height - top - bottom
+    ymax = max(MAX_PER_DAY, max((c["total"] for c in per_day), default=0))
+    slot = plot_w / len(per_day)
+    bar_w = max(5.0, slot * 0.62)
+    out = [f'<svg viewBox="0 0 {width} {height}" role="img" aria-label="每日开箱数">']
+    for tick in range(0, ymax + 1, 24):
+        y = top + plot_h - plot_h * tick / ymax
+        out.append(f'<line x1="{left}" x2="{width - 12}" y1="{y:.1f}" y2="{y:.1f}" stroke="var(--line)"/>')
+        out.append(f'<text x="{left - 8}" y="{y + 4:.1f}" text-anchor="end">{tick}</text>')
+    label_every = max(1, (len(per_day) + 14) // 15)
+    for i, c in enumerate(per_day):
+        parts = _segments(c)
+        tip = f"{c['date']:%m-%d}：{c['total']} 箱" + ("（" + "，".join(f"{name} {n}" for n, _, name in parts) + "）" if parts else "")
+        x = left + i * slot + (slot - bar_w) / 2
+        y = top + plot_h
+        if not parts:
+            y -= 2                      # 没开箱的日子画一条细线，占个位
+            out.append(f'<rect x="{x:.1f}" y="{y:.1f}" width="{bar_w:.1f}" height="2" fill="var(--none)"><title>{esc(tip)}</title></rect>')
+        for n, color, _ in parts:
+            y -= plot_h * n / ymax
+            out.append(f'<rect x="{x:.1f}" y="{y:.1f}" width="{bar_w:.1f}" height="{plot_h * n / ymax:.2f}" fill="{color}">'
+                       f'<title>{esc(tip)}</title></rect>')
+        if (len(per_day) - 1 - i) % label_every == 0:          # 从右往左数着标，今天一定有标签，且不会和前一个挤在一起
+            out.append(f'<text x="{x + bar_w / 2:.1f}" y="{height - 8}" text-anchor="middle">{c["date"]:%m-%d}</text>')
+    out.append("</svg>")
+    return "".join(out)
+
+def _mini_bar(cell):
+    parts = _segments(cell)
+    if not parts or not cell["total"]:
+        return ""
+    segs = "".join(f'<i style="width:{100 * n / cell["total"]:.2f}%;background:{color}"></i>' for n, color, _ in parts)
+    return f'<span class="mini">{segs}</span>'
+
+
+def render(data):
+    total, per_day, today = data["total"], data["per_day"], data["today"]
+    start, end = per_day[0]["date"], per_day[-1]["date"]
+    out = ['<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">',
+           '<meta name="viewport" content="width=device-width,initial-scale=1">',
+           f'<title>Tappo 开箱战报 {end:%Y-%m-%d}</title>',
+           f'<style>{CSS}</style></head><body><main>',
+           '<h1>鸣潮 Tappo · 开箱战报</h1>',
+           f'<p class="sub">{start:%Y-%m-%d} ~ {end:%Y-%m-%d}（近 {len(per_day)} 天）· 生成于 {data["now"]:%Y-%m-%d %H:%M}</p>']
+    if not data["has_data"]:
+        out.append('<div class="panel empty">还没有开箱记录。守护开过箱之后，双击「查看战报.bat」就能看到。</div>'
+                   '</main></body></html>')
+        return "".join(out)
+
+    by_type = {}
+    for g in data["items"]:
+        if g["new"]:
+            typ = g["item"]["info"].get("type")
+            if typ in rewards.TYPE_LABELS:
+                by_type[typ] = by_type.get(typ, 0) + 1
+    type_hint = "、".join(f"{rewards.TYPE_LABELS[t]} {n}" for t, n in by_type.items())
+    rarity_hint = "，".join(f"{rewards.RARITY_LABELS[r]} {total['rarity'][r]}" for r in RARITIES if total["rarity"].get(r))
+    out.append('<div class="cards">')
+    out.append(f'<div class="card"><div class="num">{total["chests"]:,}</div><div class="lbl">开箱总数</div>'
+               f'<div class="hint">左 {total["left"]}・右 {total["right"]}，消耗字元 {total["chests"] * COST_PER_CHEST:,}</div></div>')
+    out.append(f'<div class="card"><div class="num">{total["new"]}</div><div class="lbl">新增收集物</div>'
+               f'<div class="hint">{esc(type_hint) or "要等记录功能记下第一箱"}</div></div>')
+    out.append(f'<div class="card"><div class="num">{data["distinct"]}</div><div class="lbl">开出过的品种</div>'
+               f'<div class="hint">{esc(rarity_hint) or "要等记录功能记下第一箱"}</div></div>')
+    out.append(f'<div class="card today"><div class="num">{today["total"]}</div><div class="lbl">今天已开</div>'
+               f'<div class="hint">上限 {MAX_PER_DAY} 箱{("，新增 " + str(today["new"])) if today["new"] else ""}</div></div>')
+    out.append('</div>')
+
+    out.append('<h2>每日开箱</h2><div class="panel">')
+    out.append(_chart(per_day))
+    out.append('<div class="legend">')
+    for r in RARITIES:
+        out.append(f'<span><i style="background:var(--{r})"></i>{rewards.RARITY_LABELS[r]}</span>')
+    out.append('<span><i style="background:var(--unknown)"></i>开了但没认出</span>')
+    out.append('<span><i style="background:var(--none)"></i>当时还没有记录功能（只有数量）</span></div></div>')
+
+    out.append('<h2>每天开了什么</h2><div class="panel"><table><thead><tr>'
+               '<th>日期</th><th>开箱</th><th>左 / 右</th><th>构成</th><th>物品</th></tr></thead><tbody>')
+    for c in reversed(per_day):
+        shown, more = c["items"][:MAX_CHIPS], c["items"][MAX_CHIPS:]
+        if not c["total"]:
+            cell_items = '<span class="sub">—</span>'
+        elif not c["records"]:
+            cell_items = f'<span class="sub">{c["total"]} 箱，当时还没有记录功能</span>'
+        elif not c["items"]:
+            cell_items = '<span class="sub">开了，但没认出内容</span>'
+        else:
+            cell_items = f'<div class="chips">{"".join(_chip(e) for e in shown)}'
+            if more:
+                cell_items += (f'<details><summary>还有 {len(more)} 种</summary>'
+                               f'<div class="chips" style="margin:6px 0 2px">{"".join(_chip(e) for e in more)}</div></details>')
+            cell_items += '</div>'
+        new_txt = "，新增 " + str(c["new"]) if c["new"] else ""
+        row_cls = ' class="today"' if c["date"] == today["date"] else ""
+        out.append(f'<tr{row_cls}>'
+                   f'<td class="n">{c["date"]:%m-%d}<span class="sub"> 周{WEEKDAYS[c["date"].weekday()]}</span></td>'
+                   f'<td class="n">{c["total"]}{esc(new_txt)}</td>'
+                   f'<td class="n">{c["left"]} / {c["right"]}</td><td>{_mini_bar(c)}</td><td>{cell_items}</td></tr>')
+    out.append('</tbody></table></div>')
+
+    out.append('<h2>开出的收集物</h2>')
+    if data["items"]:
+        out.append('<div class="grid">')
+        for g in data["items"]:
+            info = g["item"]["info"]
+            rarity = rarity_of(info)
+            sub = "・".join(x for x in (rewards.TYPE_LABELS.get(info.get("type")), rewards.RARITY_LABELS.get(rarity)) if x)
+            badge = '<span class="badge new">新</span>' if g["new"] else ""
+            out.append(f'<div class="item{" r-" + rarity if rarity else ""}"><div class="thumb">{_img(info.get("image"))}</div>'
+                       f'<div><div class="name">{esc(g["item"]["label"])}{badge}</div>'
+                       f'<div class="sub">{esc(sub) or "还没认出类型"}</div>'
+                       f'<div class="num">开出 {g["count"]} 次{("，其中新增 " + str(g["new"]) + " 次") if g["new"] else ""}'
+                       f'，首次 {day_of(g["first"]):%m-%d}</div></div></div>')
+        out.append('</div>')
+    else:
+        out.append('<div class="panel empty">记录功能记下第一箱之后，这里会列出开出过的每一件收集物。</div>')
+
+    out.append('<h2>最近的开箱</h2><div class="panel">')
+    rows = []
+    for r in data["timeline"]:
+        key = r.get("item")
+        if isinstance(key, str) and key.startswith("img:") and key[4:] in data["alias"]:
+            key = data["alias"][key[4:]]
+        info = data["items_map"].get(key) or {} if key else {}
+        rarity = rarity_of(info) or "unknown"
+        tag = "新增" if r.get("new") is True else ("重复" if r.get("new") is False else "")
+        out_line = (f'<li><span class="t">{datetime.fromtimestamp(r["ts"]):%m-%d %H:%M}</span>'
+                    f'<span class="side">{"左" if r["side"] == "left" else "右"}</span>'
+                    f'<span class="chip r-{rarity}">{_img(info.get("image"))}{esc(info.get("name") or key or "没认出内容")}'
+                    + (f' <b>{tag}</b>' if tag else "") + '</span></li>')
+        rows.append(out_line)
+    out.append(f'<ol class="timeline">{"".join(rows)}</ol>' if rows else '<div class="empty">还没有记录。</div>')
+    out.append('</div>')
+
+    first = total["first_record"]
+    out.append('<footer>数据来自本机的守护：开了几箱取自守护日志，开出的是什么取自开箱记录（tappo_history.jsonl）。')
+    if first:
+        out.append(f'记录功能自 {datetime.fromtimestamp(first):%Y-%m-%d %H:%M} 起生效，在那之前只有数量、没有内容。')
+    out.append('<br>物品图片是官方资源服务器上的地址，断网时不显示。本页是一个离线文件：没有服务器、不加载任何第三方'
+               '脚本。想看最新的：刷新即可（守护每次开箱后会自动更新这个文件），或者双击「查看战报.bat」。</footer>')
+    out.append('</main></body></html>')
+    return "".join(out)
+
+
+# ---------------------------------------------------------------------------
+# 对外
+# ---------------------------------------------------------------------------
+def generate(path=None, now=None, days=DAYS, history=None, registry=None, log_file=None):
+    """生成战报网页，返回 (路径, 汇总数据)。数据文件读不了也不报错，页面照出（只是内容少）"""
+    path = Path(path) if path else REPORT_FILE
+    today = now or datetime.now()
+    start = (today - timedelta(days=days - 1)).date()
+    days_list = [start + timedelta(days=i) for i in range(days)]
+    if history is None:
+        history = rewards.load_history()
+    if registry is None:
+        registry = rewards.load_registry()
+    data = build(history, registry, log_counts(days_list, log_file), now=today, days=days)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(render(data), encoding="utf-8")
+    os.replace(tmp, path)
+    return path, data
+
+
+def refresh_if_exists(path=None, now=None):
+    """守护每次开箱后调用：战报文件已经存在（用户用过这个功能）才重新生成，免得凭空多出文件。
+    返回是否刷新了"""
+    path = Path(path) if path else REPORT_FILE
+    if not path.exists():
+        return False
+    generate(path, now=now)
+    return True
+
+
+def open_report(path=None):
+    """用系统默认程序打开（.html 默认就是浏览器）"""
+    os.startfile(str(Path(path) if path else REPORT_FILE))
