@@ -4,7 +4,7 @@
 # 默认只认手动触发：仓库的 Actions 页面 → 左边选 community-snapshot → Run workflow。
 # 要每天自动跑：仓库的 Settings → Secrets and variables → Actions → Variables 里加一个变量
 #   TAPPO_SNAPSHOT = true
-# 这一步要由仓库的主人自己做（什么时候把数字公开出来，是主人决定的）。
+# 这一步要由仓库的主人自己做（什么时候把数字公开出来，是主人决定的）。本仓库已经打开；fork 出去的副本要自己加。
 # 想不带贡献者名单（只有 UID 记号的那些人）：把下面 --repo 那一段换成 --no-members。
 name: community-snapshot
 
