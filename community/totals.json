@@ -1,19 +1,71 @@
 {
- "fetched_at": "2026-12-09 19:32",
+ "fetched_at": "2026-12-09 19:43",
  "server": "https://exclusive-walrus-d6ew42fe4d659ab-1252942714.ap-shanghai.app.tcloudbase.com/tappo-odds",
  "merged": {
-  "contributors": 0,
-  "total": 0,
-  "unidentified": 0,
-  "rarity": {},
-  "type": {},
-  "side": {
-   "left": {},
-   "right": {}
+  "contributors": 1,
+  "total": 217,
+  "unidentified": 1,
+  "rarity": {
+   "rare": 4,
+   "common": 188,
+   "uncommon": 25
   },
-  "new": {},
-  "duplicate": {},
-  "month": {},
+  "type": {
+   "emote": {
+    "rare": 2,
+    "common": 96,
+    "uncommon": 16
+   },
+   "accessory": {
+    "common": 29,
+    "uncommon": 4
+   },
+   "character_skin": {
+    "rare": 2,
+    "common": 63,
+    "uncommon": 5
+   }
+  },
+  "side": {
+   "left": {
+    "rare": 3,
+    "common": 93,
+    "uncommon": 12
+   },
+   "right": {
+    "rare": 1,
+    "common": 95,
+    "uncommon": 13
+   }
+  },
+  "new": {
+   "rare": 3,
+   "common": 2,
+   "uncommon": 2
+  },
+  "duplicate": {
+   "rare": 1,
+   "common": 184,
+   "uncommon": 23
+  },
+  "month": {
+   "2026-12": {
+    "emote": {
+     "rare": 2,
+     "common": 96,
+     "uncommon": 16
+    },
+    "accessory": {
+     "common": 29,
+     "uncommon": 4
+    },
+    "character_skin": {
+     "rare": 2,
+     "common": 63,
+     "uncommon": 5
+    }
+   }
+  },
   "members": []
  }
 }
