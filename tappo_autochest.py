@@ -46,7 +46,7 @@ from pathlib import Path
 # 保证从任意工作目录（如计划任务）启动时都能找到同目录的 cdp.py
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from cdp import CDP, find_pet_ws, get_targets, is_installer_page
+from cdp import CDP, PortUnavailable, find_pet_ws, get_targets, is_installer_page
 
 HERE = Path(__file__).resolve().parent
 LOG_FILE = HERE / "tappo_autochest.log"
@@ -62,6 +62,8 @@ QUIET_LOG_SEC = 300    # 静默期状态日志的节流间隔
 MAX_LOOP_SEC = 900     # 主循环心跳超过 15 分钟不动 = 假死（2026-11-20 实际发生过一次 6 小时）
 CLICK_COST = 1000      # 开一个宝箱消耗的字元（服务端返回 click_consume，此值用于预检）
 RESTART_COOLDOWN = 120  # 拉起应用失败后的冷却秒数
+# 拉起状态（不用函数属性：测试里会把 launch_app 这个名字整个换掉）
+_LAUNCH_STATE = {"last_fail": 0.0}
 # 点击未生效（点了但没开成）后的退避阶梯（秒）。不一律退避 10 分钟，因为历史上
 # "点击未生效"只有两类原因：网络超时（应用日志 chests/open timeout of 10000ms，几十秒自愈）
 # 和令牌过期掉登录——前者退避 10 分钟等于白等（2026-11-21 07:34 白丢 10 分钟），
@@ -164,6 +166,7 @@ def log(msg):
 # 会话内的命名互斥体当单实例锁：进程怎么死（被杀、崩溃）内核都会自动回收，不存在残留锁文件
 MUTEX_NAME = r"Local\WuwaTappoAutoChest"
 _single_lock = None       # (kernel32 句柄对象, 互斥体句柄)；没拿到锁时为 None
+_single_lock_failed = False   # 「锁没建起来」≠「锁被别的实例占着」：main 用它区分退出码
 
 
 def _kernel32():
@@ -178,18 +181,25 @@ def _kernel32():
 def acquire_single_instance(wait_sec=15.0):
     """本进程拿到单实例锁返回 True；已有别的实例在运行返回 False。
     同一时间只允许一个守护（--once 也算）：两个实例会对着同一个宝箱各点一次、攒字元也翻倍。
-    最多等 wait_sec 秒——看门狗刚拉起的替代进程，要等旧进程把锁放掉"""
+    最多等 wait_sec 秒——看门狗刚拉起的替代进程，要等旧进程把锁放掉。
+    建锁失败（空/0 句柄）绝不放行：锁不住就双开，宁可报错退出"""
     import ctypes
-    global _single_lock
+    global _single_lock, _single_lock_failed
     try:
         k32 = _kernel32()
-    except Exception:
-        return True        # 连互斥体都建不了的极端情况：宁可照常开箱，也不因此罢工
+    except Exception as e:
+        log(f"!! 加载 kernel32 失败，建立不了单实例锁：{e!r}——为避免双开各点一次宝箱，本实例退出")
+        _single_lock_failed = True
+        return False
     deadline = time.time() + wait_sec
     while True:
+        ctypes.set_last_error(0)        # 防御：清掉可能残留的 last error，别把上一次调用的 183 误判成本次
         handle = k32.CreateMutexW(None, 0, MUTEX_NAME)
         if not handle:
-            return True
+            err = ctypes.get_last_error()
+            log(f"!! 创建单实例互斥体失败（last error {err}）——为避免双开各点一次宝箱，本实例退出")
+            _single_lock_failed = True
+            return False
         if ctypes.get_last_error() != 183:          # ERROR_ALREADY_EXISTS：名字没被占，锁归我们
             _single_lock = (k32, handle)
             return True
@@ -207,17 +217,39 @@ def release_single_instance():
         k32.CloseHandle(handle)
 
 
+def _watchdog_decide(slept, heartbeat_age):
+    """看门狗一次巡检的决策（纯函数，便于离线测试）。
+    slept = 这次 sleep 实际跨过的单调时长；heartbeat_age = 距主循环上次心跳的单调时长。
+    返回 'ok'（一切正常）/ 'grant'（睡眠远超预期——系统休眠后唤醒，不是卡死：
+    重置心跳给主循环一轮宽限）/ 'kill'（真卡死，该拉起替代进程）"""
+    if slept > 120:                     # 预期睡 60 秒、实际跨了 120 秒以上：是休眠/唤醒
+        return "grant"
+    if heartbeat_age > MAX_LOOP_SEC:
+        return "kill"
+    return "ok"
+
+
 def _watchdog_thread():
     """看门狗：主循环心跳停滞过久（卡在无超时的调用里）时，
     转储线程栈到 tappo_hang_dump.log 供定位，然后拉起替代进程并退出，
-    保证守护永不僵尸（2026-11-20 曾假死 6 小时：进程在、日志全无）。"""
+    保证守护永不僵尸（2026-11-20 曾假死 6 小时：进程在、日志全无）。
+    心跳与耗时全部用单调时钟：休眠超过 15 分钟唤醒后墙钟会跳一大截，那不是假死，
+    别误杀守护（grant 一轮宽限）。"""
     import faulthandler
     import threading
     while True:
+        slept_from = time.monotonic()
         time.sleep(60)
-        stall = time.time() - _watchdog_thread.heartbeat
-        if stall <= MAX_LOOP_SEC:
+        action = _watchdog_decide(time.monotonic() - slept_from,
+                                  time.monotonic() - _watchdog_thread.heartbeat)
+        if action == "grant":
+            _watchdog_thread.heartbeat = time.monotonic()
+            log("看门狗：一次睡眠远超 60 秒（多半是系统休眠后唤醒），心跳已重置，"
+                "给主循环一轮宽限")
             continue
+        if action == "ok":
+            continue
+        stall = time.monotonic() - _watchdog_thread.heartbeat
         dump = HERE / "tappo_hang_dump.log"
         try:
             with open(dump, "a", encoding="utf-8") as f:
@@ -242,7 +274,7 @@ def _watchdog_thread():
         os._exit(0)                     # 替代进程已在：正常退出，免得计划任务再重启出一个，变成两个守护
 
 
-_watchdog_thread.heartbeat = time.time()
+_watchdog_thread.heartbeat = time.monotonic()
 
 
 def app_running():
@@ -330,6 +362,14 @@ def close_stale_installer():
 
 
 def launch_app():
+    """拉起应用。上次拉起失败后 RESTART_COOLDOWN（120 秒）内不再试：
+    主循环里连不上就 30 秒一轮地重试，缺 RUNASINVOKER 标志这类持续失败会变成
+    每 45 秒拉起一次 PowerShell 刷日志，高频弹进程毫无意义"""
+    now = time.time()
+    if now - _LAUNCH_STATE["last_fail"] < RESTART_COOLDOWN:
+        _throttled_log("_launch_cooldown",
+                       "上一次拉起 Tappo 失败了，冷却中（120 秒内不再反复拉起）", every=120)
+        return
     log("Tappo 未在运行，通过 start_tappo.ps1 带调试端口启动…")
     # 标记"这是我们自己的动作"：跟随退出逻辑不能把守护自己的拉起当成用户关宠物
     connect_with_retry._our_action_ts = time.time()
@@ -344,9 +384,14 @@ def launch_app():
             why = (r.stdout + r.stderr).decode("ascii", errors="replace").strip()
             log(f"启动脚本失败（退出码 {r.returncode}）：{why or '没有任何输出'}")
         time.sleep(12)
+        if app_running():
+            _LAUNCH_STATE["last_fail"] = 0.0    # 拉起成功：清掉失败冷却
+        else:
+            _LAUNCH_STATE["last_fail"] = time.time()
         log(f"启动命令已执行，进程存在: {app_running()}")
     except Exception as e:
         log(f"启动失败: {e}")
+        _LAUNCH_STATE["last_fail"] = time.time()
 
 
 STATE_JS = r"""
@@ -435,20 +480,77 @@ def _record_opening(cdp, side, api, popup, ts, bag=None):
     return text, err
 
 
+def _valid_number(value):
+    """是不是一个可比较的数字（布尔不算）：余额基线用"""
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _is_valid_ts(value):
+    """页面时间戳字段是不是一个有效数字（布尔不算）：ReadyAt 是毫秒时间戳"""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0
+
+
+def _comparable_reading(before, after, side):
+    """点击后的读数和点击前基线是否「同字段可比」：余额、该侧 ReadyAt，至少一对在
+    两边都有效。只有拿到了可比读数才算「解除未知」——只有 loggedIn 而比较字段全缺的
+    读数无从核对开没开成，仍然算末次未知"""
+    bal = _valid_number(before.get("balance")) and _valid_number(after.get("balance"))
+    ts = _is_valid_ts(before.get(f"{side}ReadyAt")) and _is_valid_ts(after.get(f"{side}ReadyAt"))
+    return bal or ts
+
+
+def _ready_at_advanced(before, after, side):
+    """该侧 ReadyAt「双时间戳均有效且前进」才采信为开箱成功。
+    只看"变了/非空"不行：点击前读取超时时 before 变成空表，页面里躺着的旧非空
+    ReadyAt 会被当成"动了"，照样误报成功、写假历史、静默近半小时（2026-11-30 实发生过）"""
+    key = f"{side}ReadyAt"
+    old, new = before.get(key), after.get(key)
+    return _is_valid_ts(old) and _is_valid_ts(new) and new > old
+
+
+def _apply_call_budget(cdp, left):
+    """把之后的 CDP 调用超时压到剩余预算内（开箱 12 秒窗口），返回还能不能等。
+    不设保底秒数：一轮里的每次调用都只花当下剩余的预算，多次调用累计也不会
+    把 12 秒窗口拖成十几秒。假连接（测试桩）没有 timeout 属性，不限制"""
+    if left <= 0:
+        return False
+    timeout = getattr(cdp, "timeout", None)
+    if isinstance(timeout, (int, float)):
+        cdp.timeout = min(timeout, left)
+    return True
+
+
 def open_one(cdp, side):
     """点击宝箱按钮并核对开箱记录（余额扣减/就绪时间戳变化）。
     没有记录就再点一次，最多 3 次。返回 (是否成功, 详情, 原因)，原因有四种：
       ok      开成了
-      logout  点击后登录态没了（令牌过期，或页面正在重载）——不是点击的错，不能退避
-      error   调试连接本身出异常——同上，重连后要立刻能开
+      logout  登录态【显式】没了（loggedIn 读出来是 False：令牌过期，或页面正在重载）
+              ——不是点击的错，不能退避
+      error   调试连接本身出异常/读不到有效状态（超时、返回 None、字段缺失的"未知"）
+              ——同上，重连后要立刻能开；绝不把未知当掉线，也绝不写假历史报假成功
       noop    页面正常、登录正常，点了却没开（网络超时等）——只有这种才进退避阶梯
+
+    点击前必须先读到有效的登录基线（before）：读不到就不点（error），显式掉登录也不点
+    （logout）。第一次确认扣款/成功就锁定那份 after 快照，宽限期内不再重读状态——免得
+    随后的读取超时把已确认的成果翻成 error/logout。整轮等待用单调时钟预算控制，
+    单次 CDP 调用的超时不会突破 12 秒开箱窗口。
 
     等待的这十几秒里顺手收集"这一箱开了什么"（页面自己发出的开箱请求的响应 + 奖励弹窗），
     开成之后记进本地文件；页面开箱后自己刷新背包的响应也顺手收下来，存成战报里「收集与合成」
     用的背包快照。收集不到不影响开箱，只是这一箱记成"未识别" """
-    before = read_state(cdp) or {}
-    note = ""
+    before = read_state(cdp)
+    if before is None or not isinstance(before.get("loggedIn"), bool):
+        # 基线都没有就点击 = 闭眼扣款：点了没开成也认不出，只能靠假历史硬凑
+        return False, (f"点击前读取状态失败或登录字段缺失[{side}]（调试连接问题，不退避，稍后自动重试）"), "error"
+    if before.get("loggedIn") is False:
+        return False, (f"点击前已确认掉登录[{side}]——不点击、不退避；在桌宠上重新登录后守护立刻恢复"), "logout"
+    if not (_valid_number(before.get("balance")) or _is_valid_ts(before.get(f"{side}ReadyAt"))):
+        # 只有 loggedIn 没有可比较的基线（余额和该侧 ReadyAt 都无效）也是闭眼扣款：
+        # 点了之后无论余额还是时间戳都无从核对，成功与否全靠猜
+        return False, (f"点击前读不到可比较基线（余额与该侧就绪时间都无效）[{side}]"
+                       f"（调试连接问题，不退避，稍后自动重试）"), "error"
     capture = None
+    orig_timeout = getattr(cdp, "timeout", None)
     try:
         mod = _rewards()
         if mod:
@@ -458,6 +560,18 @@ def open_one(cdp, side):
             except Exception:
                 capture = None
         for attempt in range(1, 4):
+            note = ""                # 每次尝试重开一份：别把上一轮的 no-button 说明带到这一轮
+            last_unknown = True      # 点击后还没拿到任何可比读数前默认"未知"：慢点击把预算耗在
+                                     # 弹窗/接口上、一次 read_state 都没做时，绝不当成"点了没反应"
+            budget_deadline = time.monotonic() + OPEN_WAIT_SEC
+
+            def budget_left():
+                """剩余预算现算现用：同一 tick 里的多次调用共享同一个不断减少的余额，
+                谁也不能拿上一次算好的旧余量再花一遍"""
+                return budget_deadline - time.monotonic()
+
+            if not _apply_call_budget(cdp, budget_left()):
+                return False, (f"点击前预算已耗尽[{side}]（调试连接问题，不退避）"), "error"
             try:
                 clicked = cdp.eval(f"""
                   (() => {{
@@ -478,44 +592,75 @@ def open_one(cdp, side):
             found_tick = found_at = None
             after = api = popup = None
             for tick in range(1, int(OPEN_WAIT_SEC / OPEN_POLL_SEC) + 1):
-                time.sleep(OPEN_POLL_SEC)
+                time.sleep(min(OPEN_POLL_SEC, max(0.0, budget_left())))   # 睡眠也不越过截止时间
                 if popup is None or not popup.get("label"):
-                    snap = _read_popup(cdp)
-                    if snap and (snap.get("label") or popup is None):
-                        popup = snap            # 优先留带"新增/重复"标签的那一眼
+                    if _apply_call_budget(cdp, budget_left()):
+                        snap = _read_popup(cdp)
+                        if snap and (snap.get("label") or popup is None):
+                            popup = snap            # 优先留带"新增/重复"标签的那一眼
                 if capture is not None:
                     try:
-                        api = capture.poll() or api
+                        if _apply_call_budget(cdp, budget_left()):
+                            api = capture.poll(deadline=budget_deadline) or api
                     except Exception:
                         pass
-                if tick % STATE_EVERY_TICKS == 0:
-                    after = read_state(cdp) or {}
-                    if not after.get("loggedIn"):
+                # 已确认开箱成功后不再重读状态（after 已锁定），只有还没确认时才核对
+                if tick % STATE_EVERY_TICKS == 0 and after is None:
+                    if not _apply_call_budget(cdp, budget_left()):
+                        note = "本轮预算用尽"
+                        break
+                    snap = read_state(cdp)
+                    if snap is None or not isinstance(snap.get("loggedIn"), bool):
+                        # 未知：不误判掉线，留在预算内下一轮重读
+                        note = "读取状态超时/字段缺失（未知，不判掉线）"
+                        last_unknown = True
+                        continue
+                    if snap.get("loggedIn") is False:
+                        # 显式掉登录的判断必须排在可比性检查之前：真实 STATE_JS 掉登录时
+                        # balance 和两侧 ReadyAt 全是 null，先判可比性会把这里变成死代码，
+                        # 白等 12 秒报 error，重连后还要连点三次误报 noop
                         return False, (f"点击后登录态失效[{side}]（令牌过期掉登录，或页面正在重载）——"
                                        f"不退避；在桌宠上重新登录后守护立刻恢复"), "logout"
-                    consume_moved = (after.get("balance") is not None and before.get("balance") is not None
-                                     and after["balance"] < before["balance"])
-                    ts_moved = (after.get(f"{side}ReadyAt") != before.get(f"{side}ReadyAt")
-                                and after.get(f"{side}ReadyAt") is not None)
+                    if not _comparable_reading(before, snap, side):
+                        # 读数有效但比较字段缺失（只有 loggedIn）：无从核对，仍算未知
+                        note = "读数缺少可比字段（余额/就绪时间缺失，仍算未知）"
+                        last_unknown = True
+                        continue
+                    last_unknown = False
+                    consume_moved = (_valid_number(snap.get("balance")) and _valid_number(before.get("balance"))
+                                     and snap["balance"] < before["balance"])
+                    ts_moved = _ready_at_advanced(before, snap, side)
                     # 只记第一次确认的时刻：每次核对都会再看到"余额动了"，要是回回都刷新，
                     # 下面的"最多再等 3 秒"就永远等不到头，会把 12 秒等满，记下的开箱时刻也晚好几秒
                     if (consume_moved or ts_moved) and found_tick is None:
                         found_tick, found_at = tick, time.time()
+                        after = snap     # 锁定确认态基线：之后宽限期里再超时/异常也不翻盘
                 # 确认开成之后：弹窗和接口响应都到手了就走；还差一样就再等一小会儿（最多 3 秒）
                 if found_tick is not None and ((popup is not None and api is not None)
                                               or tick - found_tick >= int(POPUP_GRACE_SEC / OPEN_POLL_SEC)):
                     break
+                if time.monotonic() >= budget_deadline and found_tick is None:
+                    break                # 单调时钟预算用尽：绝不让等待突破 12 秒窗口
+            if orig_timeout is not None:
+                try:
+                    cdp.timeout = orig_timeout     # 预算期钳小的超时别带进后面的背包等待
+                except Exception:
+                    pass
             if found_tick is not None:
                 # 开箱已经完成。页面会紧接着自己刷新一次背包：再多等最多 2 秒把那条响应收下来，
                 # 战报的「收集与合成」靠它。等多久都不影响开箱，也不改变下一箱的时间
                 bag = None
                 if capture is not None:
                     try:
+                        bag_deadline = time.monotonic() + BAG_WAIT_SEC   # 背包等待自己的绝对截止时间
                         for _ in range(int(BAG_WAIT_SEC / OPEN_POLL_SEC)):
                             if capture.bag is not None:
                                 break
-                            time.sleep(OPEN_POLL_SEC)
-                            capture.poll()
+                            left = bag_deadline - time.monotonic()
+                            if left <= 0:
+                                break
+                            time.sleep(min(OPEN_POLL_SEC, left))
+                            capture.poll(deadline=bag_deadline)
                         bag = capture.bag
                     except Exception:
                         bag = None
@@ -533,15 +678,29 @@ def open_one(cdp, side):
                 open_one.last_open[side] = found_at
                 save_watch_state()
                 return True, detail, "ok"
-            note = f"第{attempt}次点击后12秒内未见开箱记录"
+            note = note or f"第{attempt}次点击后12秒内未见开箱记录"
+            if last_unknown:
+                # 最后一次状态观察是"未知"（先正常后超时也算）：这箱开没开成说不准，
+                # 盲目再点一次可能双开一箱，报 noop 进退避更是在装没事——直接按连接问题
+                # 返回 error，重连后从页面状态重新判断
+                return False, (f"{note}[{side}]（末次状态未知，不盲重点击、不退避，重连后立即重试）"), "error"
             if attempt < 3:
                 log(f"宝箱[{side}] {note}，没有记录就再点一次…")
     finally:
         if capture is not None:
             try:
+                # 收尾（Network.disable 等）也受极短超时约束：预算已耗尽的一轮绝不再
+                # 陪默认的 15 秒，最多 2 秒收不回来就作罢（下一轮重连自然会关掉）
+                _apply_call_budget(cdp, 2.0)
                 capture.stop()             # Network 域只在开箱的这一小段里开着
             except Exception:
                 pass
+        if orig_timeout is not None:
+            try:
+                cdp.timeout = orig_timeout
+            except Exception:
+                pass
+    # 走到这里 = 三次尝试期间状态读数都正常、只是没开成：真正的"点击未生效"，进退避
     return False, (f"连续3次点击均未记录开箱[{side}]（点击前 balance={before.get('balance')}），"
                    f"多半是网络超时，稍后自动重试"), "noop"
 
@@ -780,6 +939,7 @@ def cycle(cdp, once=False, backoff=None, farmer=None, watch=None, loop_t0=None):
                     "请在桌宠上重新登录，登录后守护自动恢复")
         return False
     cycle._logged_out_streak = 0
+    cycle._logged_out_at = 0.0       # 登录成功：清掉掉线告警的 600 秒节流基准，下一次独立掉线立刻能报
     if getattr(cycle, "_was_logged_out", False):
         # 掉登录后重新登录上了：清掉退避和入账监督的旧状态，立刻恢复自动开箱
         # （2026-11-16、11-23 踩坑：掉登录被算成"点击未生效"而退避 10 分钟，
@@ -841,6 +1001,10 @@ def cycle(cdp, once=False, backoff=None, farmer=None, watch=None, loop_t0=None):
         if b.get("disabled") or b.get("busy"):
             log(f"宝箱[{side}]正在处理中(busy/disabled)，跳过")
             continue
+        if balance is None:
+            # 状态读取不全时键在、值是 None：拿它去比较会 TypeError 打断主循环
+            log(f"宝箱[{side}]字元余额未知（本轮状态读取不全），先不点这一侧")
+            continue
         if balance < CLICK_COST:
             log(f"宝箱[{side}]已就绪但字元不足（{balance} < {CLICK_COST}）")
             if farmer and farmer.want_farm(state):
@@ -856,55 +1020,102 @@ def cycle(cdp, once=False, backoff=None, farmer=None, watch=None, loop_t0=None):
             opened = True
             if backoff is not None:
                 backoff.record_success(side)
-            state = read_state(cdp) or state
-            balance = state.get("balance", balance)
+            # 首箱结束后重读状态：读不到、或已经掉登录，本轮绝不再试另一侧
+            fresh = read_state(cdp)
+            if fresh is None or not fresh.get("loggedIn"):
+                break
+            state = fresh
+            if state.get("balance") is not None:
+                balance = state["balance"]
         elif reason == "noop":
             # 点了没开成（有记录的原因只有网络超时）：阶梯退避，第一次只等 60 秒
             wait = (backoff.record_failure(side) if backoff is not None
                     else FAIL_BACKOFF_STEPS[0])
             log(f"宝箱[{side}]{wait} 秒后重试")
+        elif reason in ("logout", "error"):
+            # 掉登录/连接异常：立即停止本轮，不再对另一侧点击
+            break
         # logout / error：不退避——重新登录、重连之后下一轮就会再试
         if once:
             break
     return opened
 
 
+def _launch_and_connect():
+    """应用不在时：更新期让路 / 跟随退出判断 / 清理卡死的安装器 / 拉起应用再连一次。
+    连上返回 CDP（并清零失联计数），否则 None"""
+    if installer_running():
+        _throttled_log("_installer_wait",
+                       "检测到 Tappo 更新安装器正在运行，守护让路等待更新完成…" + installer_hint())
+        return None
+    if (FOLLOW_EXIT and should_follow_exit.ever_connected
+            and time.time() - connect_with_retry._our_action_ts >= 150):
+        # 曾经连上过、应用不在了、又不是我们自己刚关的：是用户关掉了桌宠。不复活，
+        # 交给 main 那边连续确认几轮后跟随退出。这个判断必须在拉起之前——
+        # 之前的版本把它放在拉起之后，结果从来没生效过，桌宠关掉 30 秒就被拉回来
+        return None
+    close_stale_installer()
+    launch_app()
+    time.sleep(3)
+    try:
+        cdp = CDP()
+        connect_with_retry._fail_streak = 0
+        return cdp
+    except Exception as e:
+        if _TARGET_PENDING_MARK in str(e):
+            # 应用刚拉起、宠物页还没挂上：这是「目标待定」，不是端口失联——
+            # 旧计数（拉起前攒下的端口失联轮数）必须清零，留着会误触发接管强杀
+            connect_with_retry._fail_streak = 0
+        log(f"启动后仍连不上调试端口: {e}")
+        return None
+
+
 def connect_with_retry():
     """连接 CDP；应用没起就拉起；端口不在则提示。
-    更新期让路：检测到更新安装器在跑时不抢启动，避免文件占用把更新卡死。"""
+    失联计数只数【连续的端口不可达】（cdp.PortUnavailable：回环上根本没有监听）——
+    目标页未就绪、WebSocket 握手失败这类「端口还活着」的毛病一概不累计，还会把旧计数
+    清零：端口断两次→目标待定→再断一次，或连着三次握手失败，都不许当成连续端口
+    失联去强杀应用。连续端口不可达到 PORT_FAIL_TAKEOVER_AFTER 轮才考虑接管；
+    连接成功即清零"""
     try:
-        return CDP()
-    except Exception:
-        pass
+        cdp = CDP()
+    except PortUnavailable:
+        connect_with_retry._fail_streak += 1       # 只有「端口不可达」这一类累计
+    except Exception as e:
+        connect_with_retry._fail_streak = 0        # 目标未就绪/握手失败：端口还在应答，不算失联
+        if app_running() and _TARGET_PENDING_MARK in str(e):
+            # 目标页尚未就绪：端口应答正常，只是宠物页还没挂上（应用启动初期）。
+            # 等下一轮重新选择目标即可，绝不杀应用
+            _throttled_log("_target_wait",
+                           "应用在运行，调试端口上还没挂出宠物页面，等页面就绪…", every=120)
+            return None
+        if not app_running():
+            return _launch_and_connect()
+        _throttled_log("_handshake_wait",
+                       "调试端口在应答但连接没建立（握手失败或页面正在切换），稍后重试…", every=120)
+        return None
+    else:
+        connect_with_retry._fail_streak = 0
+        return cdp
+    # 走到这里 = 这一轮是端口不可达
     if not app_running():
-        if installer_running():
-            _throttled_log("_installer_wait",
-                           "检测到 Tappo 更新安装器正在运行，守护让路等待更新完成…" + installer_hint())
-            return None
-        if (FOLLOW_EXIT and should_follow_exit.ever_connected
-                and time.time() - connect_with_retry._our_action_ts >= 150):
-            # 曾经连上过、应用不在了、又不是我们自己刚关的：是用户关掉了桌宠。不复活，
-            # 交给 main 那边连续确认几轮后跟随退出。这个判断必须在拉起之前——
-            # 之前的版本把它放在拉起之后，结果从来没生效过，桌宠关掉 30 秒就被拉回来
-            return None
-        close_stale_installer()
-        launch_app()
-        time.sleep(3)
-        try:
-            return CDP()
-        except Exception as e:
-            log(f"启动后仍连不上调试端口: {e}")
-            return None
+        return _launch_and_connect()
     # 进程在但端口不通：可能是更新后被提权拉起的实例，或用户手动以管理员启动
     if installer_running():
         _throttled_log("_installer_wait",
                        "Tappo 正在更新中，等待安装完成…" + installer_hint())
         return None
+    if connect_with_retry._fail_streak < PORT_FAIL_TAKEOVER_AFTER:
+        # 偶发失联：应用可能正在重启页面，先等它自己恢复，不急着杀应用
+        _throttled_log("_port_wait",
+                       f"调试端口暂不通（连续第 {connect_with_retry._fail_streak} 轮），"
+                       "先等应用自己恢复，连续失联才考虑接管", every=120)
+        return None
     if time.time() - connect_with_retry._last_takeover < 600:
         return None
     connect_with_retry._last_takeover = time.time()
     connect_with_retry._our_action_ts = time.time()  # 接管=我们自己杀应用，不算用户关闭
-    log("Tappo 在运行但调试端口不通（多半是更新后被安装器以管理员拉起的实例）。"
+    log("Tappo 在运行但调试端口连续不通（多半是更新后被安装器以管理员拉起的实例）。"
         "尝试接管…")
     try:
         subprocess.run(["taskkill", "/F", "/IM", "WuwaTappo.exe"],
@@ -921,8 +1132,13 @@ def connect_with_retry():
         launch_app()
         time.sleep(3)
         try:
-            return CDP()
+            cdp = CDP()
+            connect_with_retry._fail_streak = 0
+            return cdp
         except Exception as e:
+            if _TARGET_PENDING_MARK in str(e):
+                # 同 _launch_and_connect：接管重拉后的「目标待定」不是端口失联，清零旧计数
+                connect_with_retry._fail_streak = 0
             log(f"重启后仍连不上: {e}")
             return None
     except Exception as e:
@@ -930,8 +1146,11 @@ def connect_with_retry():
         return None
 
 
+_TARGET_PENDING_MARK = "找不到宠物页面目标"     # CDP() 在端口正常、只是没有宠物页时的报错原文
+PORT_FAIL_TAKEOVER_AFTER = 3                  # 连续这么多轮【端口不可达】才允许接管（杀应用重拉）
 connect_with_retry._last_takeover = 0.0
 connect_with_retry._our_action_ts = 0.0
+connect_with_retry._fail_streak = 0
 
 
 def should_follow_exit():
@@ -981,6 +1200,11 @@ def main():
     log("Tappo 自动开宝箱守护启动" + ("（单轮测试模式）" if args.once else ""))
     # 平时只等一下下（刚被停掉的旧实例要一点时间才放锁）；看门狗的替代进程才需要久等
     if not acquire_single_instance(wait_sec=20.0 if args.takeover else 1.5):
+        if _single_lock_failed:
+            # 锁没建起来（建锁失败）：和"已有实例在跑"是两回事，按错误码退出，
+            # 计划任务/人工都能从退出码分清这两种"没跑起来"
+            log("!! 单实例锁建立失败，守护无法确认独占运行，按错误退出（退出码 3）")
+            sys.exit(3)
         log("已有守护实例在运行，本实例直接退出（同一时间只允许一个实例操作桌宠）。"
             "想重启它：python tappo.py restart；跑单轮测试前先 python tappo.py stop")
         return
@@ -997,7 +1221,7 @@ def main():
     import threading
     threading.Thread(target=_watchdog_thread, daemon=True).start()
     while True:
-        _watchdog_thread.heartbeat = time.time()
+        _watchdog_thread.heartbeat = time.monotonic()
         cdp = None
         try:
             cdp = connect_with_retry()
@@ -1017,7 +1241,7 @@ def main():
                 sys.exit(0 if ok else 2)
             while True:
                 loop_t0 = time.time()
-                _watchdog_thread.heartbeat = loop_t0
+                _watchdog_thread.heartbeat = time.monotonic()
                 watch = chest_watch_needed()
                 cycle(cdp, backoff=backoff, farmer=farmer, watch=watch, loop_t0=loop_t0)
                 # 检查连接是否还活着（应用被关掉时 ws 会断）
@@ -1036,6 +1260,14 @@ def main():
             return
         except Exception:
             log("未捕获异常:\n" + traceback.format_exc())
+        finally:
+            # 退出/异常/--once/断线重连，全部路径都把 WebSocket 礼貌关掉，
+            # 别在 Chromium 侧留僵尸 DevTools 会话
+            if cdp is not None:
+                try:
+                    cdp.close()
+                except Exception:
+                    pass
         if args.once:
             sys.exit(1)
         now = time.time()

@@ -21,9 +21,14 @@ Tappo 更新后这些名字/结构可能会变。任何一步拿不到，都只�
   tappo_bag.json        最近一次的背包快照：每件收集物的类型、稀有度、持有件数。只在本机的战报里用，不进导出
 """
 import base64
+import contextlib
+import hashlib
 import json
 import os
 import re
+import secrets
+import tempfile
+import threading
 import time
 import urllib.parse
 from pathlib import Path
@@ -190,9 +195,17 @@ class OpenCapture:
         self.bag = None         # 最近一次拿到的背包列表
         self.enabled = False
 
-    def _call(self, method, **params):
+    def _call(self, method, deadline=None, **params):
+        """deadline（单调绝对截止时间）给了就遵守：每次取响应正文都按当下剩余预算
+        限住，一批请求共摊同一个截止时间，而不是每个请求各自领一份新预算把窗口拖爆。
+        预算用完返回 None（收集不到，不影响开箱）"""
         try:
-            return self.cdp.call(method, **params)
+            if deadline is None:
+                return self.cdp.call(method, **params)
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return None
+            return self.cdp.call(method, timeout=left, **params)
         except Exception:
             return None
 
@@ -210,9 +223,10 @@ class OpenCapture:
         except Exception:
             pass
 
-    def poll(self):
+    def poll(self, deadline=None):
         """把调试连接里攒下的事件取出来看一眼：开箱接口、背包列表的响应落地了就取回正文
-        （开箱的存进 self.data，背包的存进 self.bag）。返回奖励字段或 None"""
+        （开箱的存进 self.data，背包的存进 self.bag）。返回奖励字段或 None。
+        deadline 给了时，取正文的全过程（可能一批请求）共摊这一个截止时间"""
         if not self.enabled:
             return None
         try:
@@ -236,7 +250,7 @@ class OpenCapture:
             if state[0] != "done":
                 continue
             state[0] = "read"
-            body = self._call("Network.getResponseBody", requestId=rid) or {}
+            body = self._call("Network.getResponseBody", requestId=rid, deadline=deadline) or {}
             text = body.get("body") or ""
             if body.get("base64Encoded"):
                 text = base64.b64decode(text).decode("utf-8", errors="replace")
@@ -406,45 +420,157 @@ def names():
 # ---------------------------------------------------------------------------
 # 本地文件：物品登记表、开箱历史
 # ---------------------------------------------------------------------------
+# 登记表读改写的进程内串行化（守护开箱线程和用户顺手跑的 CLI 会并发碰同一份表）。
+# 注意：这是 RLock（同线程可重入），但 Windows 的 msvcrt 文件锁按句持有、不可重入——
+# 不要在同一次 registry_lock 里再嵌一次 registry_lock（会等满 CROSS_LOCK_WAIT_SEC 后报错）
+_REGISTRY_LOCK = threading.RLock()
+# 跨进程锁的等待上限：拿不到锁说明另一边正写着，等这么久还拿不到就报错，绝不带旧快照硬写
+CROSS_LOCK_WAIT_SEC = 10.0
+
+
+def _lock_path_for(path):
+    """目标登记表路径 → %TEMP% 下的锁文件路径。哈希前先 normcase(realpath()) 规范化：
+    Windows 上守护（计划任务）和用户终端看到的路径常差在盘符大小写、斜杠方向或
+    8.3 短名上，不规范化就会一人一把锁，跨进程互斥形同虚设。
+    锁文件只落在系统临时目录（绝不落在仓库目录，离线测试会校验目录清单）"""
+    target = Path(path) if path else ITEMS_FILE
+    key = os.path.normcase(os.path.realpath(str(target)))
+    return Path(tempfile.gettempdir()) / (
+        "tappo-registry-" + hashlib.sha256(key.encode("utf-8", "replace")).hexdigest()[:20] + ".lock")
+
+
+def _lock_wait_loop(lock_fn):
+    """在期限里反复试拿跨进程锁（lock_fn 是一次非阻塞尝试）；到期拿不到抛出最后的异常"""
+    deadline = time.monotonic() + CROSS_LOCK_WAIT_SEC
+    while True:
+        try:
+            lock_fn()
+            return
+        except OSError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.2)
+
+
+@contextlib.contextmanager
+def registry_lock(path=None):
+    """登记表读改写的串行化：进程内 RLock + 跨进程文件锁。
+    锁文件放在系统临时目录（tempfile.gettempdir()）下、按目标路径哈希命名——绝不放在
+    仓库目录里（离线测试会校验目录清单）。跨进程锁拿不到时抛 OSError，调用方按失败处理。
+    进程无论怎么死，内核都会放开文件锁，不存在残留死锁"""
+    target = Path(path) if path else ITEMS_FILE
+    with _REGISTRY_LOCK:
+        f = open(_lock_path_for(target), "a+b")
+        try:
+            unlock = None                                 # 拿到锁之后才定义解锁：没拿到就不解锁
+            if os.name == "nt":
+                import msvcrt
+
+                def try_lock():
+                    os.lseek(f.fileno(), 0, os.SEEK_SET)
+                    msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+
+                _lock_wait_loop(try_lock)
+
+                def unlock():
+                    os.lseek(f.fileno(), 0, os.SEEK_SET)
+                    msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                try:
+                    import fcntl
+                except ImportError:
+                    pass                                  # 没有可用的锁原语：只靠进程内锁
+                else:
+                    fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+
+                    def unlock():
+                        fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+            yield
+        finally:
+            if unlock is not None:
+                try:
+                    unlock()
+                except OSError:
+                    pass
+            f.close()
+
+
 def empty_registry():
     return {"v": 1, "items": {}, "alias": {}}
 
 
-def load_registry(path=None):
-    """读物品登记表。文件不存在或是坏文件都返回一份空的（调用方随后会重写它）"""
+def load_registry(path=None, strict=False):
+    """读物品登记表。strict=False（只读展示路径）：文件不存在或是坏文件都返回一份空的。
+    strict=True（写路径用）：只有 FileNotFoundError 算空表——其它 OSError（Windows 上
+    文件被杀软/CLI 瞬占的 PermissionError）或 JSON 损坏/结构不对一律抛错，
+    绝不拿一份空表回去把旧物品、贡献者编号整个覆写掉"""
     path = Path(path) if path else ITEMS_FILE
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
     except FileNotFoundError:
         return empty_registry()
     except (OSError, ValueError):
+        if strict:
+            raise
         return empty_registry()
     if not isinstance(data, dict) or not isinstance(data.get("items"), dict):
+        if strict:
+            raise ValueError(f"物品登记表结构不对（items 不是对象）: {path}")
         return empty_registry()
+    if strict:
+        # 内层也要过得去：alias 本身不是对象（含 null）、items 里混着 null/非对象条目、
+        # alias 的值不是字符串时，写路径宁可报错也不把这种表读回去再覆写（读改写会
+        # 当场炸或悄悄丢条目）。alias 的类型检查放在最前面：null.items() 会直接
+        # AttributeError，把后面本该给出的结构错误说明全吞掉
+        if "alias" in data and not isinstance(data["alias"], dict):
+            raise ValueError(f"物品登记表结构不对（alias 不是对象）: {path}")
+        for key, item in data["items"].items():
+            if not isinstance(item, dict):
+                raise ValueError(f"物品登记表结构不对（items 里 {key!r} 不是对象）: {path}")
+        for key, value in data.get("alias", {}).items():
+            if not isinstance(value, str):
+                raise ValueError(f"物品登记表结构不对（alias 里 {key!r} 不是字符串）: {path}")
     data.setdefault("alias", {})
     if not isinstance(data["alias"], dict):
+        if strict:
+            raise ValueError(f"物品登记表结构不对（alias 不是对象）: {path}")
         data["alias"] = {}
     return data
 
 
+def _atomic_write_text(path, text):
+    """原子写入：同目录下的唯一临时文件（文件名带 pid 和随机后缀）写好再 os.replace。
+    守护和 CLI 并发写同一目标时不会共抢同一个 .tmp（互相 os.replace 到一半被对方搅了）；
+    出错时尽力把临时文件删掉，不在目录里留残骸"""
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
 def save_registry(registry, path=None):
-    """先写临时文件再替换，写到一半断电也不会留下半个文件"""
+    """先写唯一临时文件再替换，写到一半断电也不会留下半个文件"""
     path = Path(path) if path else ITEMS_FILE
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(registry, ensure_ascii=False, indent=1), encoding="utf-8")
-    os.replace(tmp, path)
+    _atomic_write_text(path, json.dumps(registry, ensure_ascii=False, indent=1))
 
 
 def save_bag(items, ts, path=None):
     """写一份背包快照：{"v": 1, "ts": 时刻, "items": {物品键: {type, rarity, quantity}}}。
-    先写临时文件再替换。它记的是这台电脑上整个背包，只给本机的战报用，永远不进导出"""
+    先写唯一临时文件再替换。它记的是这台电脑上整个背包，只给本机的战报用，永远不进导出"""
     path = Path(path) if path else BAG_FILE
     data = {"v": 1, "ts": round(float(ts), 3),
             "items": {it["key"]: {"type": it["type"], "rarity": it["rarity"], "quantity": it["quantity"]}
                       for it in items}}
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-    os.replace(tmp, path)
+    _atomic_write_text(path, json.dumps(data, ensure_ascii=False, separators=(",", ":")))
 
 
 def load_bag(path=None):
@@ -472,16 +598,27 @@ def load_bag(path=None):
 
 
 def append_record(record, path=None):
-    """往历史文件追加一行。落盘后再返回（fsync）：守护随时可能被结束或断电"""
+    """往历史文件追加一行。落盘后再返回（fsync）：守护随时可能被结束或断电。
+    文件末尾上一行若没有完整换行（断电留下的残行），先补一个换行把新记录隔开，
+    别让新的一行粘在残行后面、变成一条谁也读不出的坏行"""
     path = Path(path) if path else HISTORY_FILE
     with open(path, "a", encoding="utf-8", newline="\n") as f:
+        try:
+            if path.stat().st_size > 0:
+                with open(path, "rb") as probe:
+                    probe.seek(-1, os.SEEK_END)
+                    if probe.read(1) != b"\n":
+                        f.write("\n")
+        except OSError:
+            pass                                   # 探测失败就照常追加，别因小失大
         f.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
         f.flush()
         os.fsync(f.fileno())
 
 
 def load_history(path=None):
-    """读出全部开箱记录（坏行、不认识的行跳过），按时间先后排序"""
+    """读出全部开箱记录（坏行、不认识的行跳过——残缺/损坏的末行被隔离在这一行里，
+    不拖垮整份历史），按时间先后排序"""
     path = Path(path) if path else HISTORY_FILE
     out = []
     try:
@@ -499,6 +636,8 @@ def load_history(path=None):
                     out.append(rec)
     except FileNotFoundError:
         return []
+    except OSError:
+        pass                                       # 读到一半被占用：先把已读到的还给调用方
     out.sort(key=lambda r: r["ts"])
     return out
 
@@ -525,54 +664,66 @@ def record_opening(cdp, side, api=None, popup=None, ts=None,
                    history_path=None, registry_path=None, dictionary=None):
     """开箱成功后调用：把这一箱开了什么记进历史文件，并补全物品登记表。
     返回 (给日志看的一句话, 出错说明或 None, 这一条记录或 None)。
-    这个函数在开箱流程里只做"顺手一记"，所以除了磁盘写入，内部不出错也不多等"""
+    登记表的读改写在 registry_lock（进程内 + 跨进程）下进行，且用 strict 读：
+    读不了/读坏了就报错，原文件一个字都不动，绝不拿空表覆写掉旧物品和贡献者编号。
+    历史 JSONL 的追加独立于登记表：表存不上，这一箱也照样记进历史。
+    这个函数在开箱流程里只做"顺手一记"，所以除了磁盘写入，内部出错也不往外抛"""
     ts = time.time() if ts is None else ts
     record = {"ts": round(float(ts), 3), "side": side, "item": None, "new": None}
     try:
         a = normalize_api(api)
         p = normalize_popup(popup)
-        registry = load_registry(registry_path)
-        items, alias = registry["items"], registry["alias"]
         path = p.get("path") if p else None
-        if a:
-            key = a["key"]
-            if path:
-                old = alias.get(path)
-                if old and old != key and old.startswith("img:") and old in items:
-                    # 之前只在弹窗里见过它（记成了 img:…）：把那条临时记录并进正式条目
-                    entry = items.setdefault(key, {})
-                    for field in ("image", "type", "rarity"):
-                        if items[old].get(field) and not entry.get(field):
-                            entry[field] = items[old][field]
-                    entry["first"] = min(entry.get("first", ts), items[old].get("first", ts))
-                    del items[old]
-                alias[path] = key
-        elif path and path in alias:
-            key = alias[path]                # 接口没抓到，但这张图片之前见过
-        else:
-            key = p.get("key") if p else None
         new = p["new"] if p else None
-        if key:
-            item = items.setdefault(key, {})
-            # 只补空缺，不用新读到的覆盖已有的（名称、图片一旦有了就不会变）
-            for src, dst in (("src", "image"), ("type", "type"), ("rarity", "rarity")):
-                if p and p.get(src) and not item.get(dst):
-                    item[dst] = p[src]
-            if a and a.get("rarity") and not item.get("rarity"):
-                item["rarity"] = a["rarity"]
-            if a and a.get("id"):
-                item.setdefault("id", a["id"])
-            item.setdefault("first", record["ts"])
-            if path:
-                alias.setdefault(path, key)
-            if a and not item.get("name"):
-                dictionary = dictionary if dictionary is not None else names()
-                name = dictionary.ensure(cdp).display_name(a["type"], a["name"]) if dictionary else ""
-                if name:
-                    item["name"] = name
-            save_registry(registry, registry_path)
+        registry = empty_registry()
+        reg_err = None
+        key = a["key"] if a else (p.get("key") if p else None)   # 登记表读不了时的兜底键
+        try:
+            with registry_lock(registry_path):
+                registry = load_registry(registry_path, strict=True)
+                items, alias = registry["items"], registry["alias"]
+                if a:
+                    key = a["key"]
+                    if path:
+                        old = alias.get(path)
+                        if old and old != key and old.startswith("img:") and old in items:
+                            # 之前只在弹窗里见过它（记成了 img:…）：把那条临时记录并进正式条目
+                            entry = items.setdefault(key, {})
+                            for field in ("image", "type", "rarity"):
+                                if items[old].get(field) and not entry.get(field):
+                                    entry[field] = items[old][field]
+                            entry["first"] = min(entry.get("first", ts), items[old].get("first", ts))
+                            del items[old]
+                        alias[path] = key
+                elif path and path in alias:
+                    key = alias[path]                # 接口没抓到，但这张图片之前见过
+                else:
+                    key = p.get("key") if p else None
+                if key:
+                    item = items.setdefault(key, {})
+                    # 只补空缺，不用新读到的覆盖已有的（名称、图片一旦有了就不会变）
+                    for src, dst in (("src", "image"), ("type", "type"), ("rarity", "rarity")):
+                        if p and p.get(src) and not item.get(dst):
+                            item[dst] = p[src]
+                    if a and a.get("rarity") and not item.get("rarity"):
+                        item["rarity"] = a["rarity"]
+                    if a and a.get("id"):
+                        item.setdefault("id", a["id"])
+                    item.setdefault("first", record["ts"])
+                    if path:
+                        alias.setdefault(path, key)
+                    if a and not item.get("name"):
+                        dictionary = dictionary if dictionary is not None else names()
+                        name = dictionary.ensure(cdp).display_name(a["type"], a["name"]) if dictionary else ""
+                        if name:
+                            item["name"] = name
+                    save_registry(registry, registry_path)
+        except Exception as e:
+            # 登记表这一节的任何意外（含内层结构没料到的形状）都只影响表：
+            # 原文件不动、错误说明带回去，历史照常追加
+            reg_err = f"读写物品登记表失败（原文件未动，历史照常记录）: {e!r}"
         record["item"], record["new"] = key, new
         append_record(record, history_path)
-        return describe(key, registry, new), None, record
+        return describe(key, registry, new), reg_err, record
     except Exception as e:
         return "未记录", f"写开箱记录失败：{e!r}", None

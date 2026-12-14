@@ -184,11 +184,13 @@ text, err, rec = rewards.record_opening(None, "left", api=API, popup=POPUP, ts=1
 check("R10 历史文件写不了：返回出错说明，不抛异常", err and "写开箱记录失败" in err and rec is None)
 text, err, rec = rewards.record_opening(None, "left", api=API, popup=POPUP, ts=1700000600,
                                         history_path=HIST, registry_path=_tmp / "nope" / "i.json", dictionary=d)
-check("R10b 物品表写不了：同样只返回出错说明", err and "写开箱记录失败" in err)
+check("R10b 物品表存不上：只返回出错说明（提到登记表）；历史追加独立于登记表保存，这一箱照样记下",
+      bool(err) and "登记表" in err and rec is not None and rec["item"] == "accessory:accessory_1000")
 
 lines = rewards.load_history(HIST)
 check("R11 读回历史：按时间先后；坏行、不认识的行跳过",
-      [r["ts"] for r in lines] == [1700000000.0, 1700000100.0, 1700000200.0, 1700000300.0, 1700000400.0]
+      [r["ts"] for r in lines] == [1700000000.0, 1700000100.0, 1700000200.0, 1700000300.0,
+                                   1700000400.0, 1700000600.0]
       and lines[0]["item"] == "accessory:accessory_1000")
 BAD = _tmp / "bad.jsonl"
 BAD.write_text('not json\n\n{"ts":3,"side":"up"}\n{"ts":1,"side":"left"}\n{"ts":2,"side":"right","item":"x"}\n',

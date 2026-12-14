@@ -590,6 +590,69 @@ check("C1b 没有输入 / 输入不存在 / 参数不认识 / --out 后面没文
       all(x.returncode != 0 for x in (r, r2, r3, r4)) and b"--out" in r.stderr
       and not (_tmp / "nope.json").exists() and not list(_tmp.glob("*.tmp")) and b"--out" in r4.stderr)
 
+# ============================ V7. 非空但合计为 0 的小计（0 分母防护） ============================
+# 0 值键本身合法（非负整数），但一个"非空却合计为 0"的小计块会让渲染侧 / 按类型占比除零。
+# 校验侧（Python 与 Node 两端同口径）把 0 值键在规范化时丢弃：合计不变、旧数据照常能过；
+# 渲染侧另有一层兜底，没过校验的数据直接进渲染也不崩
+zeroed = make(A_ID, "2026-12-08", {"epic": 3, "rare": 6, "common": 21}, unidentified=4)
+zeroed["rarity"]["uncommon"] = 0        # 各处只添 0 值键：合计与分颜色都自洽
+zeroed["by_type"]["emote"] = {"common": 0}
+zeroed["by_side"]["right"] = {"common": 0}
+zeroed["by_month"]["2026-12"]["emote"] = {"common": 0}
+zeroed["new_vs_duplicate"]["new"] = {"common": 0}
+clean_z = odds.validate_export(zeroed)
+merged_z, _ = odds.merge_exports([zeroed])
+check("V7 非空但合计为 0 的小计块：校验照常通过，规范化把 0 值键丢弃（合计与分颜色都不变）；合并同样吃不到 0 值键",
+      clean_z is not None and "uncommon" not in clean_z["rarity"]
+      and clean_z["by_type"].get("emote") == {} and clean_z["by_side"]["right"] == {}
+      and clean_z["by_month"]["2026-12"].get("emote") == {}
+      and clean_z["new_vs_duplicate"]["new"] == {}
+      and merged_z["side"]["right"] == {} and merged_z["type"].get("emote", {}) == {})
+
+# ---- V8 总数相同但分颜色互相挪动 → 拒收（逐色一致性）----
+def color_mismatched(mutate):
+    obj = make(A_ID, "2026-12-08", {"epic": 3, "rare": 6, "common": 21})
+    mutate(obj)
+    return obj
+
+
+cases = [
+    ("by_type", lambda o: o["by_type"].__setitem__("accessory", {"epic": 30})),
+    ("by_side", lambda o: o["by_side"].__setitem__("left", {"rare": 30})),
+    ("by_month", lambda o: o["by_month"]["2026-12"].__setitem__("accessory", {"common": 30})),
+]
+rejected = {name: odds.check_export(color_mismatched(fn)) for name, fn in cases}
+nvd_bad = color_mismatched(lambda o: o["new_vs_duplicate"].__setitem__("new", {"epic": 4}))
+check("V8 总箱数相同、分颜色对不上 → 逐项拒收并说得出是哪个维度哪种颜色；"
+      "新增按颜色超过该颜色总数也拒收（旧的只比总数会放行这些矛盾数据）",
+      all(rejected[n] == (None, f"{n} 的 epic 箱数和 rarity 对不上")
+          if n != "by_month" else rejected[n] == (None, f"{n} 的 epic 箱数和 rarity 对不上")
+          for n in rejected)
+      and odds.check_export(nvd_bad) == (None, "新增 + 重复 的 epic 箱数比 rarity 还多"))
+check("V8b check_merged 对合并汇总同样逐色核对",
+      odds.check_merged(dict(merged_z, type=dict(merged_z["type"],
+                                                 accessory={"epic": 30})))[1]
+      == "type 的 epic 箱数和 rarity 对不上")
+
+zsum = {"total": 3, "unidentified": 0, "rarity": {"common": 3},
+        "type": {"accessory": {"common": 3}, "emote": {"common": 0}},
+        "side": {"left": {"common": 3}, "right": {"common": 0}},
+        "new": {}, "duplicate": {},
+        "month": {"2026-12": {"accessory": {"common": 3}, "emote": {"common": 0}},
+                  "unknown": {"emote": {"common": 0}}}}
+try:
+    z_lines = "\n".join(odds.text_lines(zsum))
+    z_months = "\n".join(odds.month_lines(zsum))
+    z_md = "\n".join(odds.markdown(zsum))
+    z_crashed = False
+except ZeroDivisionError:
+    z_crashed = True
+check("V7b 渲染侧兜底：合计为 0 的空壳类型/侧/月份（未过校验的旧数据直接进渲染）不触发除零，整行跳过",
+      not z_crashed and "配件" in z_lines and "表情" not in z_lines
+      and "| 左箱 |" in z_md and "| 右箱 |" not in z_md and "| 表情 |" not in z_md
+      and "2026-12" in z_months
+      and "时刻未知" not in z_months and "unknown" not in z_months)
+
 after_files = listing()
 check("Z 整个测试没有在项目目录里新增或改动任何文件（登记表、导出、合并输出都只写临时目录）", after_files == before_files)
 

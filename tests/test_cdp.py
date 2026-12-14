@@ -193,6 +193,14 @@ check("A6 RSV 位被置位（未协商的扩展）→ 拒绝",
       isinstance(raises(c.ConnectionClosed, c.decode_frame, b"\xc1\x05Hello"), c.ConnectionClosed))
 check("A7 服务端发来掩码帧（违反协议）→ 拒绝",
       isinstance(raises(c.ConnectionClosed, c.decode_frame, b"\x81\x80\x01\x02\x03\x04"), c.ConnectionClosed))
+check("A8 控制帧（ping）声明超过 125 字节负载、或被分片 → 读头时立刻拒绝（RFC 6455 §5.5）",
+      isinstance(raises(c.ConnectionClosed, c.decode_frame, b"\x89\x7e\x01\x00" + b"p" * 256), c.ConnectionClosed)
+      and isinstance(raises(c.ConnectionClosed, c.decode_frame, b"\x09\x01p"), c.ConnectionClosed))
+check("A9 数据帧声明的负载长度超过上限 → 只凭 10 字节帧头就立刻拒绝，绝不先吃进内存再检查",
+      isinstance(raises(c.ConnectionClosed, c.decode_frame,
+                        b"\x81\x7f" + (10 ** 9).to_bytes(8, "big"), ), c.ConnectionClosed)
+      and isinstance(raises(c.ConnectionClosed, c.decode_frame, b"\x81\x7f" + (101).to_bytes(8, "big"),
+                             max_payload=100), c.ConnectionClosed))
 
 # ============================ B. 帧编码（客户端 → 服务端） ============================
 ok = True
@@ -205,6 +213,24 @@ check("B1 编码：FIN/文本/掩码齐全，负载能还原，长度字段用�
 check("B2 每一帧的掩码密钥都不同（协议要求不可预测）", len({c.encode_frame(1, b"x")[2:6] for _ in range(50)}) > 40)
 
 # ============================ C. 握手与 call ============================
+H_HUGE = "huge"
+
+
+class FakeSocketHuge(FakeSocket):
+    """握手响应头远超上限且【永远等不到 \\r\\n\\r\\n 终止符】"""
+
+    def _make_head(self):
+        return [b"HTTP/1.1 101 Switching Protocols\r\nX-Pad: " + b"x" * 40000, b"x" * 40000]
+
+
+class FakeSocketHugeTerminated(FakeSocket):
+    """握手响应头远超上限、但带着完整的 \\r\\n\\r\\n 终止符"""
+
+    def _make_head(self):
+        whole = b"HTTP/1.1 101 Switching Protocols\r\nX-Pad: " + b"x" * 70000 + b"\r\n\r\n"
+        return [whole[:50000], whole[50000:]]
+
+
 URL6 = "ws://[::1]:9223/devtools/page/ABC?x=1"
 with fake_wire([resp(1, {"v": 1})], url=URL6) as (d, sock):
     d.call("X")
@@ -260,9 +286,15 @@ with fake_wire(["timeout", resp(1, {"late": 1}), resp(2, {"v": 12})]) as (d, soc
           isinstance(e, TimeoutError) and "X 超时" in str(e) and again == {"v": 12})
 whole = resp(1, {"v": 1})
 with fake_wire([whole[:3], "timeout", whole[3:], resp(2, {"v": 13})]) as (d, sock):
-    e = raises(TimeoutError, d.call, "X")
+    e = raises(c.ConnectionClosed, d.call, "X")
+    check("C13 读到半个帧时超时：连接按坏掉处理立即断开（半截帧的后续到不到、到多少全说不准，"
+          "留着只会让字节流错位），不再当作可恢复的超时",
+          isinstance(e, c.ConnectionClosed) and sock.closed)
+with fake_wire([sframe(9, b"keepalive"), "timeout", resp(2, {"v": 13}), resp(3, {"v": 14})]) as (d, sock):
+    e = raises(TimeoutError, d.call, "X")            # 帧边界上没等到数据：干净的超时
     again = d.call("X")
-    check("C13 收到半个帧时超时：半帧留在缓冲里，之后不会错位", isinstance(e, TimeoutError) and again == {"v": 13})
+    check("C13b 帧边界上的超时才是干净的：连接不作废，晚到的数据照常解出",
+          isinstance(e, TimeoutError) and again == {"v": 13})
 
 big = json.dumps({"id": 1, "result": {"src": "const 字元 = 'x';\n" * 12000}}, ensure_ascii=False)
 pieces = chunked(big.encode("utf-8"), (40000,))            # 一条约 24 万字节的消息拆成 6 个分片
@@ -328,12 +360,13 @@ PAGES = [
 get_targets, c.get_targets = c.get_targets, (lambda: list(PAGES))
 check("C22 实机的页面列表（7 个窗口，宠物页排最后）→ 选中宠物页，而不是「最后一个」",
       c.find_pet_ws() == ("ws://6", "6"))
-c.get_targets = lambda: PAGES[:2]                                  # 宠物页不在：退回最后一个非安装器页
+c.get_targets = lambda: PAGES[:2]                                  # 宠物页不在：绝不兜底连别的窗口
 fell_back = c.find_pet_ws()
 c.get_targets = lambda: PAGES[:2] + [{"type": "page", "url": "http://tauri.localhost/index.html#/installer",
                                       "webSocketDebuggerUrl": "ws://ins", "id": "ins"}]
-check("C23 认不出根路由时退回最后一个非安装器页；安装器页永远不当宠物页",
-      fell_back == ("ws://1", "1") and c.find_pet_ws() == ("ws://1", "1"))
+check("C23 没有宠物页就返回 (None, None)（目标未就绪，交给上层等下一轮重选）；"
+      "安装器页/子路由窗口永远不当宠物页（旧代码会兜底连到最后一个非安装器页，常驻在错页面上）",
+      fell_back == (None, None) and c.find_pet_ws() == (None, None))
 c.get_targets = lambda: [PAGES[-1], {"type": "page", "url": "x#/installer", "webSocketDebuggerUrl": "ws://ins", "id": "ins"}]
 check("C24 宠物页不在最后也能选中", c.find_pet_ws() == ("ws://6", "6"))
 c.get_targets = get_targets
@@ -343,6 +376,282 @@ check("C25 is_pet_page：只认 tauri.localhost 的根路由",
       and not c.is_pet_page("http://tauri.localhost/index.html#/about")
       and not c.is_pet_page("https://tauri.localhost/#/") and not c.is_pet_page("http://example.com/#/")
       and not c.is_pet_page("") and not c.is_pet_page(None))
+
+# ---- C26~C31 本地探测绕过代理 / 分片状态持久化 / 发送防护 / 大小上限 / 预算 ----
+import urllib.error
+
+
+def loopback_probe(with_proxy_env):
+    """起一个真实回环 HTTP 服务：/ok 回 200，/redir 回 302 指向别处。
+    返回 (直连是否成功, 302 是否被拒绝跟随)。with_proxy_env=True 时把 http_proxy 指到
+    一个必然拒绝连接的地址：绕过系统代理的 opener 必须照样直连成功"""
+    import http.server
+    import os
+    import socketserver
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/redir":
+                self.send_response(302)
+                self.send_header("Location", "http://127.0.0.1:1/evil")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            else:
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+        def log_message(self, *a):
+            pass
+
+    srv = socketserver.TCPServer(("127.0.0.1", 0), H)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    saved = {k: v for k, v in os.environ.items() if k.lower() == "http_proxy"}
+    try:
+        if with_proxy_env:
+            os.environ["http_proxy"] = "http://127.0.0.1:1"
+        elif "http_proxy" in os.environ:
+            del os.environ["http_proxy"]
+        try:
+            with c._LOCAL_OPENER.open(f"http://127.0.0.1:{port}/json/version", timeout=3) as r:
+                direct_ok = r.status == 200 and r.read() == b"ok"
+        except Exception:
+            direct_ok = False
+        refused = raises(urllib.error.HTTPError, c._LOCAL_OPENER.open,
+                         f"http://127.0.0.1:{port}/redir", timeout=3)
+        return direct_ok, refused is not None and refused.code == 302
+    finally:
+        for k in list(os.environ):
+            if k.lower() == "http_proxy":
+                os.environ.pop(k, None)
+        os.environ.update(saved)
+        srv.shutdown()
+        srv.server_close()
+
+
+plain_direct, plain_refused = loopback_probe(False)
+proxied_direct, _ = loopback_probe(True)
+check("C26 访问本地 CDP 的 opener 绕过系统代理：http_proxy 指向死地址也照样直连回环成功",
+      plain_direct and proxied_direct
+      and all(b.startswith(("http://127.0.0.1:", "http://localhost:", "http://[::1]:"))
+              for b in c.CANDIDATE_BASES))
+check("C27 回环 opener 拒绝跟随重定向（302 → HTTPError，绝不跟着 Location 走）", plain_refused)
+
+# 分片消息收了一半超时：分片状态留在实例上，下次 recv() 接着拼（旧实现的局部变量会丢，
+# 续帧被当成协议错误废掉整条连接）
+msg = json.dumps({"id": 2, "result": {"how": "fragmented-with-timeout"}})
+half = len(msg) // 2
+frame1 = sframe(c._OP_TEXT, msg.encode()[:half], fin=False)
+frame2 = sframe(c._OP_CONT, msg.encode()[half:], fin=True)
+with fake_wire([frame1, "timeout", frame2]) as (d, sock):
+    e = raises(TimeoutError, d.call, "X")      # 第一次调用（id=1）：等续帧等到超时
+    again = d.call("X")                        # 第二次调用（id=2）：续帧到齐，拼回完整回应
+check("C28 分片消息中途超时：连接不作废，后续帧到齐后照常拼回完整 JSON（分片状态持久在实例上）",
+      isinstance(e, TimeoutError) and again == {"how": "fragmented-with-timeout"})
+
+
+class FakeSocketSendFail(FakeSocket):
+    """握手之后 sendall 一律失败：send() 必须关掉 socket 并抛 ConnectionClosed"""
+
+    def sendall(self, data):
+        self.sent.append(bytes(data))
+        if len(self.sent) > 1:                 # 第一次是握手请求，从第二次（命令帧）起失败
+            raise OSError("connection aborted")
+
+
+orig_cc, c.socket.create_connection = c.socket.create_connection, (
+    lambda addr, timeout=None: FakeSocketSendFail([], H_OK))
+try:
+    d = c.CDP(URL, timeout=1.0)
+    e = raises(c.ConnectionClosed, d.call, "X")
+    closed = d._ws._sock.closed
+finally:
+    c.socket.create_connection = orig_cc
+check("C29 send() 失败（OSError/超时）→ 关闭 socket 并抛 ConnectionClosed，不再默默留一条废连接",
+      isinstance(e, c.ConnectionClosed) and closed)
+
+def custom_handshake(sock_cls):
+    """用指定的 FakeSocket 子类走一遍握手：返回 (抛出的异常或 None, 假 socket)"""
+    sock = sock_cls([])
+    orig, c.socket.create_connection = c.socket.create_connection, (lambda addr, timeout=None: sock)
+    try:
+        c.CDP(URL, timeout=1.0)
+        return None, sock
+    except Exception as e:                    # noqa: 测试就是来看这里抛了什么
+        return e, sock
+    finally:
+        c.socket.create_connection = orig
+
+
+err, sock = custom_handshake(FakeSocketHuge)
+check("C30 握手响应头超过上限且等不到终止符 → 握手阶段即抛 ConnectionClosed（文案点名响应头上限），"
+      "socket 关闭，不陪着吃内存",
+      isinstance(err, c.ConnectionClosed) and "握手响应头" in str(err) and sock.closed)
+err, sock = custom_handshake(FakeSocketHugeTerminated)
+check("C30b 握手响应头超过上限、即使最后带完整 \\r\\n\\r\\n 终止符也照样拒绝（不带终符的超长头同样拒绝）",
+      isinstance(err, c.ConnectionClosed) and "握手响应头" in str(err) and sock.closed)
+
+saved_cap, c.MAX_MESSAGE_BYTES = c.MAX_MESSAGE_BYTES, 8
+try:
+    with fake_wire([resp(1, {"v": 1})]) as (d, sock):
+        e = raises(c.ConnectionClosed, d.call, "X")
+finally:
+    c.MAX_MESSAGE_BYTES = saved_cap
+check("C31 单条消息超过大小上限 → ConnectionClosed（上限机制本身生效，不管上限设多少）",
+      isinstance(e, c.ConnectionClosed) and sock.closed)
+
+# ping 洪水不突破调用预算 + 截止时间从 send 之前起算：假单调时钟每次对表走 0.05 秒，
+# 并让命令帧的发送本身慢 0.3 秒（发送也吃预算）。绝对截止时间的实现只会在慢发送后
+# 剩约 0.1 秒预算（一两个 pong 就该超时）；若实现把预算挪到 send 之后重算、或每圈
+# 重置预算，慢发送就不再占额度，能消费的 ping 会多出好几倍——此测试必失败
+pings = [sframe(9, b"p" + str(i).encode()) for i in range(200)]
+real_monotonic = time.monotonic
+fake_clock = {"now": real_monotonic()}
+
+
+def step_monotonic():
+    fake_clock["now"] += 0.05
+    return fake_clock["now"]
+
+
+c.time.monotonic = step_monotonic
+try:
+    with fake_wire(pings) as (d, sock):
+        real_sendall = sock.sendall
+
+        def slow_command_send(data):
+            if len(sock.sent) == 1:              # 第二条 sendall = 命令帧（第一条是握手）
+                fake_clock["now"] += 0.3         # 发送慢 0.3 秒（假时钟），必须计入预算
+            real_sendall(data)
+
+        sock.sendall = slow_command_send
+        e = raises(TimeoutError, d.call, "X", timeout=0.5)
+        pongs = [peer_decode(f) for f in sock.sent[2:]]
+        call_timeouts = sock.timeouts[1:]        # [0] 是建连时的默认超时，不算
+finally:
+    c.time.monotonic = real_monotonic
+check("C32 ping 洪水 + 慢发送：截止时间从 send 之前起算（发送吃预算）、每圈对表不重置——"
+      "命令帧确已发出，但慢发送后预算所剩无几（最多回出一个 pong，耗尽时连 pong 都不再发）"
+      "就 TimeoutError；若把截止时间挪到 send 之后重算、或每圈重置预算，能消费的 ping "
+      "会多出好几倍（不止一个 pong），该测试必失败",
+      isinstance(e, TimeoutError) and len(sock.sent) >= 2 and len(pongs) <= 1
+      and all(p[1] == 10 for p in pongs)
+      and (not pongs or pongs[-1][4] == b"p" + str(len(pongs) - 1).encode())
+      and call_timeouts and all(t <= 0.5 for t in call_timeouts))
+
+
+# ---- C33 端口可达性精确分流：有 HTTP 应答（哪怕 503）不算端口失联 ----
+class _FakeOpener:
+    """按脚本抛异常 / 回状态码的假 opener（只给 http_base/get_targets 用）"""
+
+    def __init__(self, exc=None, status=None):
+        self.exc, self.status = exc, status
+
+    def open(self, url, timeout=None):
+        if self.exc is not None:
+            raise self.exc
+
+        class _Resp:
+            status = 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        r = _Resp()
+        r.status = self.status
+        return r
+
+
+class _FakeRoutingOpener:
+    """缓存的 127.0.0.1 一族连接被拒（协议族失联），localhost/[::1] 一族正常应答：
+    清缓存重探必须真的换到活的族上拿到目标列表，只清缓存不重探/只探首候选都拿不到"""
+
+    def __init__(self):
+        self.asked = []
+
+    def open(self, url, timeout=None):
+        self.asked.append(url)
+        if url.startswith("http://127.0.0.1:"):
+            raise urllib.error.URLError(ConnectionRefusedError(10061, "连接被拒绝"))
+        body = (b'[{"type":"page","url":"http://tauri.localhost/#/",'
+                b'"webSocketDebuggerUrl":"ws://p","id":"p"}]' if "/json/list" in url else b"{}")
+
+        class _R:
+            status = 200
+
+            def read(self):
+                return body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        return _R()
+
+
+class _FakeSlowBodyOpener:
+    """连接正常、HTTP 200，但正文一读就超时：拿到了应答就不算端口不可达"""
+
+    def open(self, url, timeout=None):
+        class _R:
+            status = 200
+
+            def read(self):
+                raise socket.timeout("正文读取超时")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        return _R()
+
+
+saved_opener, saved_base = c._LOCAL_OPENER, c._base
+try:
+    c._LOCAL_OPENER = _FakeOpener(exc=urllib.error.HTTPError(
+        "http://127.0.0.1:9223/json/version", 503, "Service Unavailable", None, None))
+    c.drop_base_cache()
+    e503 = raises(RuntimeError, c.http_base)
+    refused = urllib.error.URLError(ConnectionRefusedError(10061, "连接被拒绝"))
+    c._LOCAL_OPENER = _FakeOpener(exc=refused)
+    c.drop_base_cache()
+    eref = raises(c.PortUnavailable, c.http_base)
+    # 缓存的协议族刚才还在、现在连不上：清缓存重探后必须【真的换到活的族】拿到目标列表
+    # （删掉清缓存、或清了缓存只探 127.0.0.1 首候选，都只会得到连接失败——该断言必失败）
+    routing = _FakeRoutingOpener()
+    c._LOCAL_OPENER, c._base = routing, "http://127.0.0.1:9223"
+    targets = c.get_targets()
+    reprobe_ok = (bool(targets) and targets[0]["id"] == "p"
+                  and c._base != "http://127.0.0.1:9223"
+                  and any(u.startswith("http://localhost:") for u in routing.asked))
+    # 每个候选都连接被拒 → 才是 PortUnavailable
+    c._LOCAL_OPENER, c._base = _FakeOpener(exc=refused), "http://127.0.0.1:9223"
+    etgt = raises(c.PortUnavailable, c.get_targets)
+    # HTTP 200 之后正文读取超时：端口明明应答了，不算 PortUnavailable
+    c._LOCAL_OPENER, c._base = _FakeSlowBodyOpener(), None
+    c.drop_base_cache()
+    eslow = raises(Exception, c.get_targets)
+    slow_ok = isinstance(eslow, socket.timeout) and not isinstance(eslow, c.PortUnavailable)
+finally:
+    c._LOCAL_OPENER, c._base = saved_opener, saved_base
+    c.drop_base_cache()
+check("C33 端口可达性精确分流：HTTP 503（有 HTTP 应答）→ RuntimeError 不算端口失联（不累计、不杀应用）；"
+      "所有候选连接层被拒 → PortUnavailable；缓存协议族失联 → 清缓存后【真正重探】其余候选并换到活的族"
+      "拿到目标列表（只清缓存不重探/只探首候选必失败）；HTTP 200 后正文读取超时 → 原样超时异常，"
+      "不算 PortUnavailable（不会三轮正文超时就误触发接管）",
+      isinstance(e503, RuntimeError) and not isinstance(e503, c.PortUnavailable)
+      and "503" in str(e503)
+      and isinstance(eref, c.PortUnavailable) and reprobe_ok
+      and isinstance(etgt, c.PortUnavailable) and slow_ok)
 
 
 # ============================ D. 与第三方实现互为对端（装了才跑） ============================

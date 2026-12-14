@@ -180,27 +180,35 @@ def export_from_tally(t, contributor, tool_version, today=None, uid_hint=None):
 def ensure_contributor(registry_path=None):
     """贡献者编号：16 位十六进制的随机数，第一次导出时生成，记在物品表里之后沿用。
     合并的人靠它认出"同一个贡献者的再次导出"（取最新的那份，不重复累计）。
-    它是纯随机数，和账号、机器信息没有任何关系"""
-    registry = rewards.load_registry(registry_path)
-    cid = registry.get("contributor")
-    if not (isinstance(cid, str) and CONTRIBUTOR_RE.fullmatch(cid)):
-        cid = secrets.token_hex(8)
-        registry["contributor"] = cid
-        rewards.save_registry(registry, registry_path)
-    return cid
+    它是纯随机数，和账号、机器信息没有任何关系。
+    读改写在 rewards.registry_lock 下、用 strict 读：表读不了/读坏了就抛错，
+    绝不悄悄换一个新编号（那会让同一个贡献者在社区服务器上被算成两个人）"""
+    with rewards.registry_lock(registry_path):
+        registry = rewards.load_registry(registry_path, strict=True)
+        cid = registry.get("contributor")
+        if not (isinstance(cid, str) and CONTRIBUTOR_RE.fullmatch(cid)):
+            cid = secrets.token_hex(8)
+            registry["contributor"] = cid
+            rewards.save_registry(registry, registry_path)
+        return cid
 
 
 # ---------------------------------------------------------------------------
 # 合并多份导出
 # ---------------------------------------------------------------------------
 def _count_block(obj, allowed):
-    """{键: 非负整数}，键只能出现在 allowed 里；不合格返回 None"""
+    """{键: 非负整数}，键只能出现在 allowed 里；不合格返回 None。
+    值为 0 的键直接丢弃（和导出侧 _compact 的口径一致）：一个"非空但合计为 0"的小计块
+    会在渲染侧触发除零——这里在门口就把它化成空块（合计不变，旧数据照常能过）"""
     if not isinstance(obj, dict):
         return None
+    out = {}
     for key, value in obj.items():
         if key not in allowed or type(value) is not int or value < 0:
             return None
-    return dict(obj)
+        if value > 0:
+            out[key] = value
+    return out
 
 
 def _nested(obj, outer, inner):
@@ -226,6 +234,43 @@ def _total(blocks):
 def _total_months(blocks):
     """by_month 是三层：{月份: {类型: {颜色: 数量}}}"""
     return sum(_total(block) for block in blocks.values())
+
+
+def _color_totals(blocks):
+    """{键: {颜色: 数量}} 按颜色加总 → {颜色: 数量}（跨外层键逐色求和）"""
+    out = {}
+    for block in blocks.values():
+        for rarity, n in block.items():
+            out[rarity] = out.get(rarity, 0) + n
+    return out
+
+
+def _color_totals_months(blocks):
+    """by_month（三层）按颜色加总 → {颜色: 数量}"""
+    out = {}
+    for block in blocks.values():
+        for rarity, n in _color_totals(block).items():
+            out[rarity] = out.get(rarity, 0) + n
+    return out
+
+
+def _check_color_consistency(clean, names, month_name=None):
+    """各维度按颜色加总后必须和总表（rarity）逐色相等，新增+重复也逐色不得超过总表。
+    只比总数不够：总数相同、颜色互相挪动的矛盾数据照样是坏文件。返回拒收原因或 None"""
+    rarity = clean["rarity"]
+    dims = [(names[0], _color_totals(clean[names[0]])),
+            (names[1], _color_totals(clean[names[1]])),
+            (month_name, _color_totals_months(clean[month_name]))]
+    for name, per in dims:
+        for r in ORDER:
+            if per.get(r, 0) != rarity.get(r, 0):
+                return f"{name} 的 {r} 箱数和 rarity 对不上"
+    nvd = clean.get("new_vs_duplicate") or {}
+    for r in ORDER:
+        if (nvd.get("new", {}).get(r, 0) + nvd.get("duplicate", {}).get(r, 0)
+                > rarity.get(r, 0)):
+            return f"新增 + 重复 的 {r} 箱数比 rarity 还多"
+    return None
 
 
 def _count_block_types(block):
@@ -312,6 +357,9 @@ def check_export(obj):
             return None, f"{name} 的箱数合计和 recorded 对不上"
     if _total(clean["new_vs_duplicate"]) > recorded:
         return None, "新增 + 重复 比 recorded 还多"
+    why = _check_color_consistency(clean, ("by_type", "by_side"), "by_month")
+    if why:
+        return None, why
     if "uid_hint" in obj:
         hint = obj["uid_hint"]
         if not isinstance(hint, str) or not UID_HINT_RE.fullmatch(hint):
@@ -383,6 +431,12 @@ def check_merged(obj):
             return None, f"{name} 的箱数合计和 total 对不上"
     if _total({"n": clean["new"], "d": clean["duplicate"]}) > total:
         return None, "新增 + 重复 比 total 还多"
+    why = _check_color_consistency(
+        dict(clean, rarity=clean["rarity"], type=clean["type"], side=clean["side"],
+             new_vs_duplicate={"new": clean["new"], "duplicate": clean["duplicate"]},
+             month=clean["month"]), ("type", "side"), "month")
+    if why:
+        return None, why
     return clean, None
 
 
@@ -461,7 +515,8 @@ COLOR_W = 7                                  # 百分比那一列的宽度：刚
 
 
 def _splits(counts, n):
-    return "   ".join(pad(pct(counts.get(r, 0) / n), COLOR_W, True) for r in ORDER)
+    """一行按颜色的小计占比。n <= 0（非空但合计为 0 的坏数据）时全部按 0 计，不除零"""
+    return "   ".join(pad(pct(counts.get(r, 0) / n if n > 0 else 0.0), COLOR_W, True) for r in ORDER)
 
 
 def _color_head():
@@ -486,8 +541,8 @@ def text_lines(t):
     out.append(pad("类型", 12) + pad("箱数", 8, True) + pad("占全部", 10, True) + "   " + _color_head())
     for typ in TYPES:
         counts = t["type"].get(typ)
-        if not counts:
-            continue
+        if not counts or sum(counts.values()) <= 0:
+            continue                     # 合计为 0 的空壳类型：没有可算的比例，跳过不崩
         n = sum(counts.values())
         out.append(pad(rewards.TYPE_LABELS[typ], 12) + pad(f"{n:,}", 8, True)
                    + pad(pct(n / t["total"]), 10, True) + "   " + _splits(counts, n))
@@ -512,13 +567,16 @@ def month_lines(t):
     for month in months:
         counts = _merge_blocks(t["month"][month])
         n = sum(counts.values())
+        if n <= 0:
+            continue                     # 合计为 0 的空壳月份：没有可算的比例，跳过不崩
         out.append(pad("时刻未知" if month == UNKNOWN_MONTH else month, 10)
                    + pad(f"{n:,}", 8, True) + "   " + _splits(counts, n))
     return out
 
 
 def _cells(counts, n):
-    return [pct(counts.get(r, 0) / n) for r in ORDER]
+    """一列按颜色的小计占比。n <= 0（非空但合计为 0 的坏数据）时全部按 0 计，不除零"""
+    return [pct(counts.get(r, 0) / n if n > 0 else 0.0) for r in ORDER]
 
 
 def mask_hint(hint):
@@ -558,14 +616,14 @@ def markdown(t):
               "|---|---:|---:" + split_rule]
     for typ in TYPES:
         counts = t["type"].get(typ)
-        if counts:
+        if counts and sum(counts.values()) > 0:      # 合计为 0 的空壳类型不输出（防除零）
             n = sum(counts.values())
             lines.append(f"| {rewards.TYPE_LABELS[typ]} | {n:,} | {pct(n / t['total'])} "
                          + "| " + " | ".join(_cells(counts, n)) + " |")
     lines += ["", "**左箱 / 右箱**", "", "| 位置 | 箱数 " + split_head, "|---|---:" + split_rule]
     for side in SIDES:
         counts = t["side"].get(side) or {}
-        if counts:
+        if counts and sum(counts.values()) > 0:      # 合计为 0 的空壳侧不输出（防除零）
             n = sum(counts.values())
             lines.append(f"| {'左箱' if side == 'left' else '右箱'} | {n:,} "
                          + "| " + " | ".join(_cells(counts, n)) + " |")
@@ -576,6 +634,8 @@ def markdown(t):
         for month in months:
             counts = _merge_blocks(t["month"][month])
             n = sum(counts.values())
+            if n <= 0:                               # 合计为 0 的空壳月份不输出（防除零）
+                continue
             lines.append(f"| {'时刻未知' if month == UNKNOWN_MONTH else month} | {n:,} "
                          + "| " + " | ".join(_cells(counts, n)) + " |")
     marked = t.get("members") or []

@@ -13,6 +13,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import cdp as cdp_mod
+import odds
 import tappo_autochest as t
 
 # 测试期间日志/基线文件写到临时目录，绝不碰真实的 tappo_autochest.log / watch_state.json
@@ -616,12 +617,16 @@ class FakeCDPCounting(FakeCDP):
 
 
 class Clock:
-    """假时钟：sleep 真的把时间往前拨，这样"记下的开箱时刻"和"等了多久"才有意义可查"""
+    """假时钟：sleep 真的把时间往前拨，这样"记下的开箱时刻"和"等了多久"才有意义可查。
+    monotonic 跟着一起走：open_one 的 12 秒预算用的是单调时钟"""
 
     def __init__(self):
         self.now = 1_800_000_000.0
 
     def time(self):
+        return self.now
+
+    def monotonic(self):
         return self.now
 
     def sleep(self, seconds):
@@ -644,6 +649,539 @@ check("T29g 弹窗和接口响应都没抓到：第一次确认开箱（第 5 �
       cdp.polls == t.STATE_EVERY_TICKS + int(t.POPUP_GRACE_SEC / t.OPEN_POLL_SEC) + int(t.BAG_WAIT_SEC / t.OPEN_POLL_SEC)
       and abs(t.open_one.last_open["left"] - (t0 + t.STATE_EVERY_TICKS * t.OPEN_POLL_SEC)) < 1e-4      # 时间戳大了，浮点误差也大
       and abs(waited - cdp.polls * t.OPEN_POLL_SEC) < 1e-4)
+
+
+# ---- 第 1 批修复：open_one 三态 / 双箱防护 / 看门狗 / 拉起冷却 / 连接分流 ----
+class FakeCDPStateCtl(FakeCDP):
+    """状态读取可以按开关坏掉：state_none → 返回 None（读取超时/失败）；
+    state_missing → 返回缺 loggedIn 字段的字典（字段缺失，"未知"而不是掉线）"""
+
+    def __init__(self):
+        super().__init__()
+        self.state_none = False
+        self.state_missing = False
+
+    def eval(self, expr, await_promise=False):
+        if "loggedIn" in expr:
+            if self.state_none:
+                return None
+            if self.state_missing:
+                return {"balance": 1234, "leftReadyAt": 5, "rightReadyAt": 5}
+            return dict(self.state)
+        return super().eval(expr, await_promise)
+
+
+class FakeCDPReads(FakeCDP):
+    """数状态读取次数；第 fail_after 次之后的状态读取全部返回 None"""
+
+    def __init__(self, fail_after):
+        super().__init__()
+        self.state_reads = 0
+        self.fail_after = fail_after
+
+    def eval(self, expr, await_promise=False):
+        if "loggedIn" in expr:
+            self.state_reads += 1
+            if self.state_reads > self.fail_after:
+                return None
+        return super().eval(expr, await_promise)
+
+
+# ---- T30 点击前必须有有效登录基线：读不到/字段缺失/显式掉登录都不点击 ----
+cdp = FakeCDPStateCtl()
+cdp.state_none = True
+cdp.buttons = [btn("left")]
+opened, detail, reason = t.open_one(cdp, "left")
+check("T30 点击前读取状态失败（before=None）→ 返回 error、绝不点击（旧代码拿空基线照样点，"
+      "页面里的旧 ReadyAt 会被当成\"开过了\"，写假历史静默近半小时）",
+      opened is False and reason == "error" and cdp.clicks == [])
+cdp = FakeCDPStateCtl()
+cdp.state["loggedIn"] = False
+cdp.buttons = [btn("left")]
+opened, detail, reason = t.open_one(cdp, "left")
+check("T30b 点击前显式掉登录（loggedIn=False）→ 返回 logout、不点击、不退避",
+      opened is False and reason == "logout" and cdp.clicks == [])
+cdp = FakeCDPStateCtl()
+cdp.state_missing = True
+cdp.buttons = [btn("left")]
+opened, detail, reason = t.open_one(cdp, "left")
+check("T30c 点击前登录字段缺失（读到了但不知登录态）→ 当未知处理：error、不点击、不误判掉线",
+      opened is False and reason == "error" and cdp.clicks == [])
+
+# ---- T31 点击后全是"未知"：绝不写假历史，也绝不报假成功 ----
+n_hist = len(rewards.load_history())
+cdp = FakeCDPStateCtl()
+cdp.buttons = [btn("left")]
+cdp.on_click = lambda side: setattr(cdp, "state_none", True)      # 点击后连接开始超时
+opened, detail, reason = t.open_one(cdp, "left")
+check("T31 点击后始终读不到状态（未知）→ 返回 error（不是 noop、不进退避），没有写任何假历史，"
+      "也不再盲目补点第 2、3 次（末次状态未知时不重试）",
+      opened is False and reason == "error" and len(rewards.load_history()) == n_hist
+      and cdp.clicks == ["left"])
+
+cdp = fresh()
+cdp.buttons = [btn("left")]
+def _logout_shape(side):              # 真实 STATE_JS 掉登录时的完整结构：loggedIn=False，
+    cdp.state.update(loggedIn=False, balance=None,   # balance 和两侧 ReadyAt 全部 null
+                     leftReadyAt=None, rightReadyAt=None)
+cdp.on_click = _logout_shape
+opened, detail, reason = t.open_one(cdp, "left")
+check("T30e 点击后掉登录（真实 STATE_JS 结构：loggedIn=False 且 balance/两侧 ReadyAt 全为 null）→ "
+      "立即返回 logout，不被「可比性」检查挡成未知白等 12 秒、误报 error 或恢复后连点三次误报 noop",
+      opened is False and reason == "logout" and cdp.clicks == ["left"])
+
+cdp = FakeCDPStateCtl()
+cdp.state["balance"] = None           # 余额和两侧 ReadyAt 都无效：没有可比较基线
+cdp.state["leftReadyAt"] = None
+cdp.state["rightReadyAt"] = None
+cdp.buttons = [btn("left")]
+opened, detail, reason = t.open_one(cdp, "left")
+check("T30d 登录在但无可比较基线（余额与该侧 ReadyAt 都无效）→ error、不点击："
+      "点了也无处核对成功与否，等于闭眼扣款",
+      opened is False and reason == "error" and cdp.clicks == []
+      and "可比较基线" in detail)
+
+# ---- T31b 先正常后超时：末次状态未知 → error，不误报 noop、不盲重试 ----
+cdp = FakeCDPReads(fail_after=2)      # 直接调 open_one：before(1)、第5tick(2) 正常，第10tick(3) 起超时
+cdp.buttons = [btn("left")]
+opened, detail, reason = t.open_one(cdp, "left")
+cdp2 = FakeCDPReads(fail_after=3)     # 再走一遍 cycle 全链路（初读多占一次读数）
+cdp2.buttons = [btn("left")]
+bo = t.Backoff()
+cycle_opened = run(cdp2, bo)
+check("T31b 先正常后超时（末次状态未知）→ 直接断言 reason == 'error'（而不是 noop）：开没开成说不准，"
+      "不进退避（退避表全空）、不盲目标注「点击未生效」、不点第二三次，重连后从页面状态重新判断",
+      opened is False and reason == "error" and cdp.clicks == ["left"]
+      and cycle_opened is False and cdp2.clicks == ["left"] and not bo.until and not bo.level)
+
+# ---- T31c 点击后一次状态都没读（预算被前面的睡眠/调用耗尽）→ error、只点一次 ----
+clock2 = Clock()
+saved_time2, t.time = t.time, clock2
+saved_poll = t.OPEN_POLL_SEC
+t.OPEN_POLL_SEC = 4.0                 # 每 tick 睡 4 秒假时间：3 个 tick 就把 12 秒预算睡完，
+                                      # 第 5 tick 的 read_state 一次都轮不到
+try:
+    cdp = FakeCDPReads(fail_after=99)         # 状态读取本身永远正常（拿来数次数）
+    cdp.buttons = [btn("left")]
+    opened, detail, reason = t.open_one(cdp, "left")
+    reads, clicks = cdp.state_reads, list(cdp.clicks)
+finally:
+    t.time = saved_time2
+    t.OPEN_POLL_SEC = saved_poll
+check("T31c 慢点击/慢弹窗把预算耗尽、点击后一次 read_state 都没做（末次仍未知）→ 返回 error、"
+      "只点一次：不盲目补点第 2、3 次，更不误报 noop 进退避（last_unknown 默认按未知起算）",
+      opened is False and reason == "error" and clicks == ["left"] and reads == 1)
+
+# ---- T32 首次确认成功后锁定基线：宽限期里的读取失败不再翻盘 ----
+def ok_open_sides(cdp):
+    """双箱版 ok_open：点击哪侧就扣哪侧、只清那一侧的按钮"""
+    def _click(side):
+        cdp.state["balance"] -= 1000
+        cdp.state[side + "ReadyAt"] = time.time() * 1000
+        cdp.buttons = [b for b in cdp.buttons if b["side"] != side]
+    cdp.on_click = _click
+
+
+cdp = FakeCDPReads(fail_after=2)          # 读 1（before）、读 2（第 5 tick 确认）成功，之后全坏
+cdp.buttons = [btn("left")]
+ok_open_sides(cdp)
+opened, detail, reason = t.open_one(cdp, "left")
+check("T32 确认开箱后基线已锁定：宽限期里读取再坏也不翻盘（不再重读状态，"
+      "更不会把已确认的 after 覆写成 None 后 AttributeError / 误报 logout）",
+      opened is True and reason == "ok" and cdp.state_reads == 2 and "字元 2000→1000" in detail)
+
+# ---- T33/T34 双箱循环：首侧失败立即停；首箱后状态异常不再点第二箱 ----
+cdp = fresh(); bo = t.Backoff()
+cdp.buttons = [btn("left"), btn("right")]
+cdp.on_click = lambda side: cdp.state.__setitem__("loggedIn", False)
+opened = run(cdp, bo)
+check("T33 双箱同时就绪、第一侧点完掉登录：立即停止，不再对第二侧点击（不退避）",
+      opened is False and cdp.clicks == ["left"] and not bo.until)
+cdp = FakeCDPError()
+t.cycle._logged_out_streak = 0
+cdp.buttons = [btn("left"), btn("right")]
+bo = t.Backoff()
+opened = run(cdp, bo)
+check("T33b 双箱第一侧连接异常（error）：同样立即停止，不点第二侧",
+      opened is False and cdp.clicks == [] and not bo.until)
+cdp = FakeCDPReads(fail_after=3)          # cycle 初读(1)、before(2)、第5tick 确认(3)成功；cycle 首箱后的重读(4)起全坏
+cdp.buttons = [btn("left"), btn("right")]
+ok_open_sides(cdp)
+bo = t.Backoff()
+opened = run(cdp, bo)
+check("T34 首箱成功后重读状态失败（None）：本轮不再试另一侧，已开的那箱照常入账",
+      opened is True and cdp.clicks == ["left"])
+
+
+class FakeCDPBalNone(FakeCDP):
+    """首箱之后重读状态：登录还在，但 balance 键的值是 None"""
+
+    def __init__(self):
+        super().__init__()
+        self.state_reads = 0
+
+    def eval(self, expr, await_promise=False):
+        if "loggedIn" in expr:
+            self.state_reads += 1
+            if self.state_reads >= 3:
+                st = dict(self.state)
+                st["balance"] = None
+                return st
+        return super().eval(expr, await_promise)
+
+
+cdp = FakeCDPBalNone()
+cdp.buttons = [btn("left"), btn("right")]
+ok_open_sides(cdp)
+bo = t.Backoff()
+opened = run(cdp, bo)
+check("T34b 首箱后 balance 读成 None：保留旧值继续，不再 TypeError 打断主循环；另一侧照常开",
+      opened is True and cdp.clicks == ["left", "right"] and not bo.until)
+
+# ---- T35 重新登录清掉 600 秒告警节流 ----
+t.cycle._logged_out_at = time.time()
+cdp = fresh(); ok_open(cdp)
+run(cdp, None)
+check("T35 登录成功即清 _logged_out_at：下一次独立掉线立刻能告警（不被上一次的 600 秒节流压掉）",
+      t.cycle._logged_out_at == 0.0)
+
+# ---- T36 看门狗：单调时钟 + 休眠唤醒宽限 ----
+check("T36 看门狗决策：正常→ok；心跳停滞超限→kill；单次睡眠远超 60 秒（系统休眠唤醒）→grant 宽限，"
+      "且休眠判定优先于卡死判定（墙钟大跳不再误杀守护）；心跳基线用的是单调时钟",
+      t._watchdog_decide(61, 10) == "ok"
+      and t._watchdog_decide(30, t.MAX_LOOP_SEC + 1) == "kill"
+      and t._watchdog_decide(300, t.MAX_LOOP_SEC * 5) == "grant"
+      and abs(t._watchdog_thread.heartbeat - time.monotonic()) < 3600)
+
+
+# ---- T37 单实例锁：建锁失败绝不放行 ----
+class _FailK32:
+    CreateMutexW = staticmethod(lambda *a: 0)
+    CloseHandle = staticmethod(lambda h: None)
+
+
+t.release_single_instance()
+saved_k32 = t._kernel32
+t._kernel32 = lambda: _FailK32()
+try:
+    got = t.acquire_single_instance(0)
+finally:
+    t._kernel32 = saved_k32
+check("T37 CreateMutexW 返回空句柄 → 返回 False 报错退出，绝不放行（旧代码直接当拿到锁，"
+      "等于没有单实例保护：两个守护对同一个宝箱各点一次）",
+      got is False and t._single_lock is None)
+
+# ---- T38 拉起失败后的冷却 ----
+runs = []
+
+
+class _LaunchOK:
+    returncode = 0
+    stdout = b""
+    stderr = b""
+
+
+saved_run, saved_app = t.subprocess.run, t.app_running
+t.subprocess.run = lambda *a, **k: (runs.append(a), _LaunchOK())[1]
+t.app_running = lambda: False
+try:
+    t._LAUNCH_STATE["last_fail"] = time.time()          # 刚失败过：冷却期内
+    _REAL_LAUNCH()                                      # 直接调真函数（T14 起模块名已被换成桩）
+    throttled = len(runs)
+    t._LAUNCH_STATE["last_fail"] = 0.0                  # 冷却已过
+    _REAL_LAUNCH()
+finally:
+    t.subprocess.run, t.app_running = saved_run, saved_app
+    t._LAUNCH_STATE["last_fail"] = 0.0
+check("T38 拉起失败后的 120 秒冷却：冷却期内不再拉起 PowerShell（旧代码每 45 秒高频拉一次），到期后恢复",
+      throttled == 0 and len(runs) == 1)
+
+# ---- T39 连接失败分流：只数连续端口不可达；目标未就绪/握手失败绝不杀应用 ----
+launches, kills = [], []
+
+
+class _PortDown:
+    """端口不可达：cdp.http_base 探测不到任何监听时抛的就是这一类"""
+
+    def __init__(self):
+        self.calls = 0
+
+    def __call__(self):
+        self.calls += 1
+        raise cdp_mod.PortUnavailable("调试端口不通（9223，IPv4/IPv6 均未监听），应用是否带调试端口启动？")
+
+
+class _TargetPending:
+    """端口在、宠物页还没挂上"""
+
+    def __call__(self):
+        raise RuntimeError("找不到宠物页面目标，应用是否在运行？调试端口是否开启？")
+
+
+class _HandshakeFail:
+    """端口在、目标在、但 WebSocket 建连/升级失败"""
+
+    def __call__(self):
+        raise ConnectionError("WebSocket 握手被拒绝: HTTP/1.1 503")
+
+
+class _PortThenPending:
+    """第一次连接报端口不可达（应用没起），拉起后的重试报目标待定（页面还没挂上）"""
+
+    def __init__(self):
+        self.calls = 0
+
+    def __call__(self):
+        self.calls += 1
+        if self.calls == 1:
+            raise cdp_mod.PortUnavailable("调试端口不通（9223，IPv4/IPv6 均未监听），应用是否带调试端口启动？")
+        raise RuntimeError("找不到宠物页面目标，应用是否在运行？调试端口是否开启？")
+
+
+def _reset_conn_state():
+    t.connect_with_retry._fail_streak = 0
+    t.connect_with_retry._last_takeover = 0.0
+
+
+saved = (t.CDP, t.app_running, t.installer_running, t.launch_app, t.close_stale_installer,
+         t.subprocess.run)
+t.app_running = lambda: True
+t.installer_running = lambda: False
+t.launch_app = lambda: launches.append(1)
+t.close_stale_installer = lambda: None
+t.subprocess.run = lambda cmd, **k: (kills.append(cmd), subprocess.CompletedProcess(cmd, 0))[1]
+try:
+    # 目标页尚未就绪：5 轮都不杀应用、不累计失联
+    _reset_conn_state()
+    t.CDP = _TargetPending()
+    outs = [t.connect_with_retry() for _ in range(5)]
+    target_ok = all(o is None for o in outs) and not kills and t.connect_with_retry._fail_streak == 0
+    # 握手失败（端口还活着）：5 轮都不杀应用、不累计失联
+    _reset_conn_state()
+    t.CDP = _HandshakeFail()
+    outs = [t.connect_with_retry() for _ in range(5)]
+    hs_ok = all(o is None for o in outs) and not kills and t.connect_with_retry._fail_streak == 0
+    # 端口可达但 /json/version 异常（HTTP 503 一类）：有 HTTP 应答就不算端口失联，
+    # 同样不累计、不杀应用
+    _reset_conn_state()
+    t.CDP = lambda: (_ for _ in ()).throw(
+        RuntimeError("调试端口可达但 /json/version 异常（HTTP 503），是否有别的程序占用 9223？"))
+    outs = [t.connect_with_retry() for _ in range(5)]
+    http503_ok = all(o is None for o in outs) and not kills and t.connect_with_retry._fail_streak == 0
+    # 端口断两次 → 目标待定一轮 → 再断一次：不是连续三次，绝不接管
+    _reset_conn_state()
+    port = _PortDown()
+    t.CDP = port
+    t.connect_with_retry()
+    t.connect_with_retry()
+    t.CDP = _TargetPending()
+    t.connect_with_retry()
+    t.CDP = port
+    t.connect_with_retry()
+    mixed_ok = not kills and 1 <= t.connect_with_retry._fail_streak < t.PORT_FAIL_TAKEOVER_AFTER
+    # 连续 3 轮端口不可达：第 3 轮才接管（taskkill）
+    _reset_conn_state()
+    kills.clear()
+    port = _PortDown()
+    t.CDP = port
+    w1, w2 = t.connect_with_retry(), t.connect_with_retry()
+    waited_kills = len(kills)
+    t.connect_with_retry()
+    port_ok = (w1 is None and w2 is None and waited_kills == 0
+               and any("taskkill" in k[0] for k in kills))
+    # 启动应用后目标待定：拉起前攒下的端口失联轮数必须清零（否则应用刚起来就可能
+    # 因为旧计数凑满 3 轮被接管强杀）。序列必须是「先端口不可达→拉起→重试时目标待定」，
+    # 这样只有 _launch_and_connect 里对目标待定的清零才能把计数归零
+    _reset_conn_state()
+    launches.clear()
+    t.app_running = lambda: False
+    t.CDP = _PortThenPending()
+    t.connect_with_retry._fail_streak = 2     # 预置两轮旧失联计数（这一轮端口不可达后为 3）
+    launched_pending = t.connect_with_retry()
+    launch_pending_ok = (launched_pending is None and launches
+                         and t.connect_with_retry._fail_streak == 0)
+    launches.clear()                  # 这一次拉起是本场景的预期动作，别算进收尾断言
+    # 连接成功：失联计数清零
+    t.app_running = lambda: True
+    t.CDP = lambda: "connected"
+    ok_reset = t.connect_with_retry() == "connected" and t.connect_with_retry._fail_streak == 0
+finally:
+    (t.CDP, t.app_running, t.installer_running, t.launch_app, t.close_stale_installer,
+     t.subprocess.run) = saved
+    _reset_conn_state()
+check("T39 失联计数只数【连续端口不可达】：目标未就绪/握手失败/端口可达但 HTTP 异常 5 轮都不杀应用不累计；"
+      "端口断两次→目标待定→再断一次也不触发接管；真连续 3 轮端口不可达才接管杀应用重拉；"
+      "启动应用后目标待定即清零旧计数；重连成功即清零",
+      target_ok and hs_ok and http503_ok and mixed_ok and port_ok and launch_pending_ok
+      and ok_reset and not launches)
+
+
+
+# ---- T40~T42 登记表防清库 / 历史独立 / 唯一临时文件 / 跨进程锁 ----
+def raises_exc(exc, fn, *a, **kw):
+    try:
+        fn(*a, **kw)
+    except exc:
+        return True
+    except Exception:
+        return False
+    return False
+
+
+safe_dir = _tmp / "regsafe"
+safe_dir.mkdir()
+regp = safe_dir / "items.json"
+regp.write_text(json.dumps({"v": 1, "items": {"accessory:accessory_1000": {"type": "accessory"}},
+                            "alias": {}, "contributor": "0123456789abcdef"}), encoding="utf-8")
+bad_json = safe_dir / "bad.json"
+bad_json.write_text("{not json", encoding="utf-8")
+as_dir = safe_dir / "adir"
+as_dir.mkdir()
+check("T40 load_registry(strict=True)：读不了（Windows 上把目录当文件读 → PermissionError）或 JSON 损坏都抛错，"
+      "绝不返回空表（写路径拿着空表覆写 = 清空整份物品表和贡献者编号）；只读展示路径照旧宽容地拿空表",
+      raises_exc(OSError, rewards.load_registry, as_dir, True)
+      and raises_exc(ValueError, rewards.load_registry, bad_json, True)
+      and rewards.load_registry(as_dir) == rewards.empty_registry()
+      and rewards.load_registry(bad_json) == rewards.empty_registry())
+
+n_hist = len(rewards.load_history())
+text, err, rec = rewards.record_opening(None, "left", popup=POPUP, ts=1700000001,
+                                        history_path=rewards.HISTORY_FILE, registry_path=as_dir)
+check("T40b 登记表读不了（杀软/CLI 瞬时占用）：这一箱照样记进历史（按弹窗图片记键），"
+      "错误说明提到登记表、原文件一个字没动",
+      rec is not None and rec["item"] == "img:character_atlas/abc.png"
+      and bool(err) and "登记表" in err and len(rewards.load_history()) == n_hist + 1
+      and "accessory:accessory_1000" in rewards.load_registry(regp)["items"])
+
+text, err, rec = rewards.record_opening(None, "left",
+                                        api={"asset_name": "accessory_1000", "asset_type": "accessory"},
+                                        ts=1700000002, history_path=rewards.HISTORY_FILE,
+                                        registry_path=safe_dir / "nope" / "items.json")
+check("T40c 登记表存不上（目录不存在）：照样只影响表，历史照样追加（表保存失败不跳过历史）",
+      rec is not None and rec["item"] == "accessory:accessory_1000"
+      and bool(err) and "登记表" in err and len(rewards.load_history()) == n_hist + 2)
+
+hist2 = safe_dir / "h2.jsonl"
+hist2.write_bytes(b'{"ts": 1700000000.0, "side": "left", "item": null}')      # 残行：没有结尾换行
+rewards.append_record({"ts": 1700000003.0, "side": "right", "item": None}, hist2)
+hist3 = safe_dir / "h3.jsonl"
+hist3.write_bytes(b'{"ts": 1700000004.0, "side": "left", "item": null}\n{"ts": 1700000005.0, "si')  # 真正截断的末行
+rewards.append_record({"ts": 1700000006.0, "side": "right", "item": None}, hist3)
+recs3 = rewards.load_history(hist3)
+recs = rewards.load_history(hist2)
+check("T41 历史末行残缺（断电留下半行、没有换行；含真正截断的 JSON 半行）：追加前先补换行隔开，"
+      "好记录都读得回、坏行被隔离跳过",
+      len(recs) == 2 and recs[0]["ts"] == 1700000000.0 and recs[1]["ts"] == 1700000003.0
+      and hist2.read_bytes().endswith(b"\n")
+      and [r["ts"] for r in recs3] == [1700000004.0, 1700000006.0])
+
+for _ in range(3):
+    rewards.save_registry({"v": 1, "items": {}, "alias": {}}, regp)
+conc = safe_dir / "conc.json"
+code = ("import sys\n"
+        f"sys.path.insert(0, {str(Path(t.__file__).resolve().parent)!r})\n"
+        "import odds\n"
+        f"cid = odds.ensure_contributor({str(conc)!r})\n"
+        "for _ in range(4):\n"
+        f"    cid = odds.ensure_contributor({str(conc)!r})\n"
+        "print(cid)\n")
+env = dict(os.environ, PYTHONIOENCODING="utf-8")
+procs = [subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, env=env)
+         for _ in range(2)]
+outs = [p.communicate()[0].decode().strip() for p in procs]
+saved_cid = json.loads(conc.read_text(encoding="utf-8")).get("contributor")
+check("T42 原子写不留 .tmp 残骸（唯一临时文件名，用后即换名/清理）；两个进程并发读改写同一份登记表，"
+      "拿到的是同一个贡献者编号（%TEMP% 下的跨进程锁 + strict 读改写），文件仍是合法 JSON",
+      list(safe_dir.glob("*.tmp")) == [] and outs[0] == outs[1]
+      and saved_cid == outs[0] and len(outs[0]) == 16)
+
+# ---- T43 _ready_at_advanced 的边界 ----
+check("T43 _ready_at_advanced：旧值缺失/为 0/布尔 True 都不算有效；相等、倒退不算前进；"
+      "双时间戳均有效且前进才算",
+      t._ready_at_advanced({"leftReadyAt": None}, {"leftReadyAt": 99}, "left") is False
+      and t._ready_at_advanced({"leftReadyAt": 0}, {"leftReadyAt": 99}, "left") is False
+      and t._ready_at_advanced({"leftReadyAt": True}, {"leftReadyAt": 99}, "left") is False
+      and t._ready_at_advanced({"leftReadyAt": 99}, {"leftReadyAt": None}, "left") is False
+      and t._ready_at_advanced({"leftReadyAt": 99}, {"leftReadyAt": 99}, "left") is False
+      and t._ready_at_advanced({"leftReadyAt": 99}, {"leftReadyAt": 98}, "left") is False
+      and t._ready_at_advanced({"leftReadyAt": 99}, {"leftReadyAt": 99.5}, "left") is True)
+
+# ---- T44 建锁失败与「已有实例」可区分 ----
+class _FailK32:
+    CreateMutexW = staticmethod(lambda *a: 0)
+    CloseHandle = staticmethod(lambda h: None)
+
+
+t.release_single_instance()
+t._single_lock_failed = False
+saved_k32 = t._kernel32
+t._kernel32 = lambda: _FailK32()
+try:
+    got = t.acquire_single_instance(0)
+    failed_flag = t._single_lock_failed
+finally:
+    t._kernel32 = saved_k32
+    t._single_lock_failed = False
+t.MUTEX_NAME = f"Local\\TappoAutoChestTest-{os.getpid()}-{int(time.time())}"
+t._single_lock_failed = False
+assert t.acquire_single_instance(0) is True            # 自己先拿住锁
+busy = t.acquire_single_instance(0) is False and t._single_lock_failed is False
+t.release_single_instance()
+check("T44 建锁失败（空句柄）→ 返回 False 且 _single_lock_failed 置位（main 据此以退出码 3 报错退出）；"
+      "「已有实例占用」同样返回 False 但不置位——两种「没跑起来」分得清",
+      got is False and failed_flag and busy and t._single_lock_failed is False)
+
+# ---- T45 跨进程锁：路径规范化（大小写/斜杠等价）+ 真实锁竞争 ----
+lower = rewards._lock_path_for(Path("C:/Users/daw/AppData/Local/Temp/whatever.JSON"))
+upper = rewards._lock_path_for(Path("c:\\users\\daw\\appdata\\local\\temp\\WHATEVER.json"))
+check("T45 锁路径按 normcase(realpath) 规范化：盘符/目录大小写不同的同一目标映射到同一把锁"
+      "（否则守护和 CLI 各拿各的锁，跨进程互斥形同虚设）",
+      lower == upper and lower.name.startswith("tappo-registry-") and lower.suffix == ".lock"
+      and lower.parent == Path(rewards.tempfile.gettempdir()))
+
+held = safe_dir / "held.json"
+code_hold = ("import sys, time\n"
+             f"sys.path.insert(0, {str(Path(t.__file__).resolve().parent)!r})\n"
+             "import rewards\n"
+             "with rewards.registry_lock(" + repr(str(held)) + "):\n"
+             "    print('held', flush=True)\n"
+             "    time.sleep(2.0)\n")
+holder = subprocess.Popen([sys.executable, "-c", code_hold], stdout=subprocess.PIPE, env=env)
+holder.stdout.readline()                                   # 等另一个进程把锁拿住
+t0 = time.time()
+code_read = ("import sys\n"
+             f"sys.path.insert(0, {str(Path(t.__file__).resolve().parent)!r})\n"
+             "import odds, json\n"
+             "print(odds.ensure_contributor(" + repr(str(held)) + "))\n")
+waited = subprocess.run([sys.executable, "-c", code_read], capture_output=True, env=env, timeout=30)
+took = time.time() - t0
+holder.wait()
+check("T45b 真实锁竞争：另一进程持有锁时，第二个进程的读改写会等锁释放再进（等了约 2 秒），"
+      "而不是各写各的",
+      waited.returncode == 0 and took >= 1.0
+      and odds.CONTRIBUTOR_RE.fullmatch(waited.stdout.decode().strip()) is not None)
+
+# ---- T46 物品表内层结构损坏：strict 拒绝 + 历史照常追加 ----
+badinner = safe_dir / "badinner.json"
+badinner.write_text(json.dumps({"v": 1, "items": {"accessory:x": None}, "alias": {}}), encoding="utf-8")
+check("T46 items 内层有条目为 null：strict 读取抛 ValueError（不当空表覆写），lenient 照旧宽容",
+      raises_exc(ValueError, rewards.load_registry, badinner, True)
+      and rewards.load_registry(badinner)["items"] == {"accessory:x": None})
+badalias = safe_dir / "badalias.json"
+badalias.write_text('{"v":1,"items":{},"alias":null}', encoding="utf-8")
+check("T46c alias 为 null：strict 同样抛 ValueError（给出结构错误说明，而不是 AttributeError），"
+      "lenient 补一个空对照表",
+      raises_exc(ValueError, rewards.load_registry, badalias, True)
+      and rewards.load_registry(badalias)["alias"] == {})
+n_hist = len(rewards.load_history())
+text, err, rec = rewards.record_opening(None, "left", api={"asset_name": "accessory_1000",
+                                                            "asset_type": "accessory"},
+                                        ts=1700000007, history_path=rewards.HISTORY_FILE,
+                                        registry_path=badinner)
+check("T46b 登记表内层损坏时 record_opening：不崩、原文件未动、这一箱照样记进历史",
+      rec is not None and bool(err) and "登记表" in err
+      and len(rewards.load_history()) == n_hist + 1
+      and json.loads(badinner.read_text(encoding="utf-8"))["items"] == {"accessory:x": None})
 
 failed = [n for n, c in results if not c]
 print(f"\n{len(results) - len(failed)}/{len(results)} 通过" + (f"，失败: {failed}" if failed else ""))

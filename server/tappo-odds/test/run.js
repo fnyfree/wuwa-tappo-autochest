@@ -182,6 +182,34 @@ const parsed = (r) => JSON.parse(r.body);
       side: { left: {}, right: {} }, new: {}, duplicate: {}, month: {} });
     assert.ok(rules.isNewerOrEqual(a2, a1) && !rules.isNewerOrEqual(a1, a2) && rules.isNewerOrEqual(a1, clone(a1)));
   });
+  await check('R7 非空但合计为 0 的小计（0 值键）：照常通过校验，规范化时 0 值键被丢弃（和 Python 的 odds._count_block 同口径）', () => {
+    const e = make(A, '2026-12-07', { rare: 2, common: 8 });
+    e.rarity.uncommon = 0;                     // 各处只添 0 值键：合计与分颜色都自洽
+    e.by_type.emote = { common: 0 };
+    e.by_side.right = { common: 0 };
+    e.new_vs_duplicate.new = { common: 0 };
+    e.by_month['2026-12'].emote = { common: 0 };
+    const r = rules.checkExport(e, NOW);
+    assert.ok(r.clean, JSON.stringify(r));
+    assert.ok(!('uncommon' in r.clean.rarity));
+    assert.deepStrictEqual(r.clean.by_type.emote, {});
+    assert.deepStrictEqual(r.clean.by_side.right, {});
+    assert.deepStrictEqual(r.clean.new_vs_duplicate.new, {});
+    assert.deepStrictEqual(r.clean.by_month['2026-12'].emote, {});
+  });
+  await check('R8 总数相同但分颜色对不上 → 逐项拒收（和 Python 的逐色一致性校验同口径）', () => {
+    const cases = [
+      [(e) => { e.by_type.accessory = { epic: 10 }; }, 'by_type 的 epic 箱数和 rarity 对不上'],
+      [(e) => { e.by_side.left = { rare: 10 }; }, 'by_side 的 rare 箱数和 rarity 对不上'],
+      [(e) => { e.by_month['2026-12'].accessory = { common: 10 }; }, 'by_month 的 rare 箱数和 rarity 对不上'],
+      [(e) => { e.new_vs_duplicate.new = { epic: 3 }; }, '新增 + 重复 的 epic 箱数比 rarity 还多'],
+    ];
+    for (const [mutate, reason] of cases) {
+      const e = make(A, '2026-12-07', { rare: 2, common: 8 });
+      mutate(e);
+      assert.deepStrictEqual(rules.checkExport(e, NOW), { reason }, reason);
+    }
+  });
 
   // ============================ H. 接口 ============================
   await check('H1 还没有任何人提交：GET 返回 200、ok、0 位贡献者、全是 0', async () => {

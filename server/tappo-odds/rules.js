@@ -30,13 +30,15 @@ const TOOL_RE = /^[\p{L}\p{N}_.\- ]{1,60}$/u;
 const isObject = (x) => x !== null && typeof x === 'object' && !Array.isArray(x);
 const isCount = (x) => Number.isInteger(x) && x >= 0;
 
-// {键: 非负整数}，键只能出现在 allowed 里；不合格返回 null
+// {键: 非负整数}，键只能出现在 allowed 里；不合格返回 null。
+// 值为 0 的键直接丢弃（和 Python 侧 odds._count_block 的口径一致）：一个「非空但合计为 0」
+// 的小计块会在渲染侧触发除零——在门口就把它化成空块（合计不变，旧数据照常能过）
 function countBlock(obj, allowed) {
   if (!isObject(obj)) return null;
   const out = {};
   for (const key of Object.keys(obj)) {
     if (!allowed.includes(key) || !isCount(obj[key])) return null;
-    out[key] = obj[key];
+    if (obj[key] > 0) out[key] = obj[key];
   }
   return out;
 }
@@ -69,6 +71,41 @@ function countBlockTypes(block) {
 
 const total = (blocks) => Object.values(blocks).reduce((sum, b) => sum + Object.values(b).reduce((x, y) => x + y, 0), 0);
 const totalMonths = (blocks) => Object.values(blocks).reduce((sum, b) => sum + total(b), 0);
+// {键: {颜色: 数量}} 按颜色加总 → {颜色: 数量}（和 Python 的 odds._color_totals 一致）
+const colorTotals = (blocks) => {
+  const out = {};
+  for (const block of Object.values(blocks)) {
+    for (const [r, n] of Object.entries(block)) out[r] = (out[r] || 0) + n;
+  }
+  return out;
+};
+// by_month（三层）按颜色加总 → {颜色: 数量}
+const colorTotalsMonths = (blocks) => {
+  const out = {};
+  for (const block of Object.values(blocks)) {
+    for (const [r, n] of Object.entries(colorTotals(block))) out[r] = (out[r] || 0) + n;
+  }
+  return out;
+};
+// 各维度按颜色加总后必须和总表（rarity）逐色相等，新增+重复也逐色不得超过总表。
+// 只比总数不够：总数相同、颜色互相挪动的矛盾数据照样是坏文件。返回拒收原因或 null
+function checkColorConsistency(clean, typeKey, sideKey, monthKey, nvdKey) {
+  const rarity = clean.rarity;
+  const dims = [[typeKey, colorTotals(clean[typeKey])], [sideKey, colorTotals(clean[sideKey])],
+    [monthKey, colorTotalsMonths(clean[monthKey])]];
+  for (const [name, per] of dims) {
+    for (const r of ORDER) {
+      if ((per[r] || 0) !== (rarity[r] || 0)) return { reason: `${name} 的 ${r} 箱数和 rarity 对不上` };
+    }
+  }
+  const nvd = clean[nvdKey] || {};
+  for (const r of ORDER) {
+    if (((nvd.new || {})[r] || 0) + ((nvd.duplicate || {})[r] || 0) > (rarity[r] || 0)) {
+      return { reason: `新增 + 重复 的 ${r} 箱数比 rarity 还多` };
+    }
+  }
+  return null;
+}
 const withCommas = (n) => n.toLocaleString('en-US');
 
 function isRealDate(s) {
@@ -156,6 +193,9 @@ function checkExport(obj, now = Date.now()) {
   if (total({ n: clean.new_vs_duplicate.new || {}, d: clean.new_vs_duplicate.duplicate || {} }) > recorded) {
     return { reason: '新增 + 重复 比 recorded 还多' };
   }
+  // 分颜色也要对得上（和 Python 的 odds._check_color_consistency 同口径）
+  const why = checkColorConsistency(clean, 'by_type', 'by_side', 'by_month', 'new_vs_duplicate');
+  if (why) return why;
   if (obj.uid_hint !== undefined) {
     if (typeof obj.uid_hint !== 'string' || !UID_HINT_RE.test(obj.uid_hint)) return { reason: 'uid_hint 不是 5 个数字' };
     clean.uid_hint = obj.uid_hint;
