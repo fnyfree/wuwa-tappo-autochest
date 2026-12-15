@@ -4,12 +4,19 @@
 用法：python tests/test_failure_policy.py"""
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
+
+for _stream in (sys.stdout, sys.stderr):   # 默认 GBK 控制台/管道打不出「・」(U+30FB) 会崩，统一按 UTF-8 容错输出
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import cdp as cdp_mod
@@ -40,6 +47,10 @@ class FakeCDP:
         self.buttons = []
         self.on_click = lambda side: None
         self.clicks = []
+
+    def drain(self, timeout=0.0):
+        """桩：真 CDP 的 drain 把 socket 里迟到的消息读进事件缓冲；这里没有 socket，空操作"""
+        return None
 
     def eval(self, expr, await_promise=False):
         if "btn.click()" in expr:
@@ -364,18 +375,24 @@ check("T22 开箱成功 → 追加一条开箱记录（没收集到奖励就是�
 
 
 class FakeCDPReward(FakeCDP):
-    """会弹奖励弹窗、并且带着 Network 域的假连接：走一遍开箱记录的完整链路"""
+    """会弹奖励弹窗、并且带着 Network 域的假连接：走一遍开箱记录的完整链路。
+    弹窗只在点击之后出现（点击前页面干净）：点击前 read_popup 拿到 None、stale 弹窗为空，
+    点击后才回真正的弹窗；popup_reads 只数弹窗出现之后的读取"""
 
     def __init__(self, popup, body):
         super().__init__()
         self.popup, self.body, self.calls, self.pending, self.popup_reads = popup, body, [], [], 0
+        self.popup_live = False                             # 点击后弹窗才出现
 
     def eval(self, expr, await_promise=False):
         if "chest-reward-popup" in expr:
-            self.popup_reads += 1
-            return self.popup
+            if self.popup_live:
+                self.popup_reads += 1
+                return self.popup
+            return None
         res = super().eval(expr, await_promise)
-        if "btn.click()" in expr and res == "clicked":       # 点击之后页面自己发出开箱请求
+        if "btn.click()" in expr and res == "clicked":       # 点击之后页面自己发出开箱请求、弹窗弹出
+            self.popup_live = True
             self.pending = [
                 {"method": "Network.requestWillBeSent", "params": {"requestId": "c1", "request": {
                     "url": "https://api.example/api/frontend/chests/open"}}},
@@ -565,14 +582,16 @@ check("T29 页面开箱后自己刷新背包：守护把那条响应存成背包
 check("T29b 先存快照、后刷新战报：战报的「收集与合成」里就是这一次的背包",
       "已收集 <b>2</b> 种，共 <b>3</b> 件" in report.REPORT_FILE.read_text(encoding="utf-8"))
 cdp, (opened, detail, reason) = run_bag(7)                        # 背包响应比"确认开箱"晚两轮才到
-check("T29c 背包响应来得比确认开箱晚：再多等一小会儿也把它收下来；开箱结果不变",
+check("T29c 背包响应来得比确认开箱晚：再多等一小会儿也把它收下来；开箱结果不变。"
+      "poll 计数含确认那一拍状态查询后的立即 poll（旧代码该拍被跳过）",
       opened and reason == "ok" and rewards.load_bag()["items"] == BAG_ITEMS
-      and cdp.bag_fetches == 1 and cdp.polls == 7 and cdp.calls[-1] == ("Network.disable", None))
+      and cdp.bag_fetches == 1 and cdp.polls == 8 and cdp.calls[-1] == ("Network.disable", None))
 rewards.BAG_FILE.unlink()
 cdp, (opened, detail, reason) = run_bag(99)                       # 背包响应一直不来
-check("T29d 背包响应一直不来：确认开箱（第 5 轮）之后最多再等 2 秒（5 轮）就收工，开箱照常、不写快照、战报照常刷新",
+check("T29d 背包响应一直不来：确认开箱（第 5 轮）之后最多再等约 2 秒就收工（+1 轮给可能的第二份背包），"
+      "开箱照常、不写快照、战报照常刷新",
       opened and reason == "ok" and not rewards.BAG_FILE.exists()
-      and cdp.polls == 5 + int(t.BAG_WAIT_SEC / t.OPEN_POLL_SEC)
+      and cdp.polls == 6 + int(t.BAG_WAIT_SEC / t.OPEN_POLL_SEC) + 1
       and cdp.calls[-1] == ("Network.disable", None) and "<h1>" in report.REPORT_FILE.read_text(encoding="utf-8"))
 cdp, (opened, detail, reason) = run_bag(3, bag_readable=False)    # 背包那条响应取不回来
 check("T29e 背包响应取不回来：当作没拿到，不写快照，开箱和记录照常",
@@ -644,11 +663,11 @@ try:
     waited = clock.now - t0
 finally:
     t.time = saved_time
-check("T29g 弹窗和接口响应都没抓到：第一次确认开箱（第 5 轮）之后再等最多 3 秒（7 轮）就走，不会把 12 秒等满；"
-      "记下的开箱时刻就是第一次确认的那一刻（下一箱的排程靠它）",
-      cdp.polls == t.STATE_EVERY_TICKS + int(t.POPUP_GRACE_SEC / t.OPEN_POLL_SEC) + int(t.BAG_WAIT_SEC / t.OPEN_POLL_SEC)
+check("T29g 弹窗和接口响应都没抓到：第一次确认开箱（第 5 轮，状态查询后立即 poll 一次）之后再等最多 3 秒（7 轮）"
+      "就走，不会把 12 秒等满；记下的开箱时刻就是第一次确认的那一刻（下一箱的排程靠它）",
+      cdp.polls == t.STATE_EVERY_TICKS + 1 + int(t.POPUP_GRACE_SEC / t.OPEN_POLL_SEC) + int(t.BAG_WAIT_SEC / t.OPEN_POLL_SEC)
       and abs(t.open_one.last_open["left"] - (t0 + t.STATE_EVERY_TICKS * t.OPEN_POLL_SEC)) < 1e-4      # 时间戳大了，浮点误差也大
-      and abs(waited - cdp.polls * t.OPEN_POLL_SEC) < 1e-4)
+      and abs(waited - (cdp.polls - 1) * t.OPEN_POLL_SEC) < 1e-4)      # 立即 poll 的那一拍不额外睡 0.4 秒
 
 
 # ---- 第 1 批修复：open_one 三态 / 双箱防护 / 看门狗 / 拉起冷却 / 连接分流 ----
@@ -938,6 +957,19 @@ class _PortThenPending:
         raise RuntimeError("找不到宠物页面目标，应用是否在运行？调试端口是否开启？")
 
 
+class _PortThenHandshake:
+    """第一次连接报端口不可达，拉起后的重试报握手失败（端口方向活着）"""
+
+    def __init__(self):
+        self.calls = 0
+
+    def __call__(self):
+        self.calls += 1
+        if self.calls == 1:
+            raise cdp_mod.PortUnavailable("调试端口不通（9223，IPv4/IPv6 均未监听），应用是否带调试端口启动？")
+        raise ConnectionError("WebSocket 握手被拒绝: HTTP/1.1 503")
+
+
 def _reset_conn_state():
     t.connect_with_retry._fail_streak = 0
     t.connect_with_retry._last_takeover = 0.0
@@ -1001,6 +1033,40 @@ try:
     launch_pending_ok = (launched_pending is None and launches
                          and t.connect_with_retry._fail_streak == 0)
     launches.clear()                  # 这一次拉起是本场景的预期动作，别算进收尾断言
+    # 拉起后的重试是【握手失败】（不是端口不可达、也不只目标待定）：同样清零旧计数
+    _reset_conn_state()
+    t.CDP = _PortThenHandshake()
+    t.connect_with_retry._fail_streak = 2
+    launched_hs = t.connect_with_retry()
+    hs_reset_ok = launched_hs is None and t.connect_with_retry._fail_streak == 0
+    launches.clear()                  # 这次的拉起同样是场景预期动作
+    # 接管（taskkill 杀掉重拉）之后重试握手失败：也必须清零旧计数——
+    # 否则接管后应用刚起来就被残留计数再触发一轮接管。
+    # 一次调用走完整链路：端口不可达凑满计数 → taskkill（应用随之消失）→ 重拉 →
+    # 重试报握手失败 → 清零。删掉接管重连里的清零代码本场景必失败
+    _reset_conn_state()
+    kills.clear()
+    takeover_state = {"app_up": True}
+    t.app_running = lambda: takeover_state["app_up"]
+    real_kill_mock = t.subprocess.run
+
+    def _kill_means_gone(cmd, **k):
+        kills.append(cmd)
+        if cmd and "taskkill" in str(cmd[0]):
+            takeover_state["app_up"] = False      # 杀掉了：应用从此不在
+        return subprocess.CompletedProcess(cmd, 0)
+
+    t.subprocess.run = _kill_means_gone
+    t.CDP = _PortThenHandshake()      # 第 1 次调用：端口不可达；重拉后的重试（第 2 次）：握手失败
+    t.connect_with_retry._fail_streak = t.PORT_FAIL_TAKEOVER_AFTER - 1   # 差一轮就触发接管
+    result = t.connect_with_retry()                                       # 凑满 → 接管 → 重拉 → 握手失败
+    t.subprocess.run = real_kill_mock
+    takeover_hs_reset = (result is None
+                         and any("taskkill" in k[0] for k in kills)   # 真的走到 taskkill
+                         and launches                                   # 真的重拉了
+                         and t.connect_with_retry._fail_streak == 0)  # 重连后清零
+    kills.clear()
+    launches.clear()
     # 连接成功：失联计数清零
     t.app_running = lambda: True
     t.CDP = lambda: "connected"
@@ -1011,9 +1077,9 @@ finally:
     _reset_conn_state()
 check("T39 失联计数只数【连续端口不可达】：目标未就绪/握手失败/端口可达但 HTTP 异常 5 轮都不杀应用不累计；"
       "端口断两次→目标待定→再断一次也不触发接管；真连续 3 轮端口不可达才接管杀应用重拉；"
-      "启动应用后目标待定即清零旧计数；重连成功即清零",
+      "启动应用后目标待定/握手失败（一切非端口不可达）即清零旧计数；重连成功即清零",
       target_ok and hs_ok and http503_ok and mixed_ok and port_ok and launch_pending_ok
-      and ok_reset and not launches)
+      and hs_reset_ok and takeover_hs_reset and ok_reset and not launches)
 
 
 
@@ -1182,6 +1248,204 @@ check("T46b 登记表内层损坏时 record_opening：不崩、原文件未动�
       rec is not None and bool(err) and "登记表" in err
       and len(rewards.load_history()) == n_hist + 1
       and json.loads(badinner.read_text(encoding="utf-8"))["items"] == {"accessory:x": None})
+
+# ---- T47 日志按体积容错轮转：备份名 .1.log；占锁失败跳过轮转照常追加 ----
+rot_dir = _tmp / "rotate"
+rot_dir.mkdir()
+main_log = rot_dir / "vol.log"                     # 备份名按派生规则应是 vol.1.log
+backup_log = rot_dir / "vol.1.log"
+saved_log, saved_limit = t.LOG_FILE, t.LOG_ROTATE_BYTES
+t.LOG_FILE, t.LOG_ROTATE_BYTES = main_log, 100   # 备份名从 LOG_FILE 派生：vol.log → vol.1.log
+try:
+    main_log.write_text("x" * 200, encoding="utf-8")            # 已超上限
+    t.log("新的一行")
+    rotated = backup_log.read_text(encoding="utf-8") == "x" * 200 \
+        and main_log.read_text(encoding="utf-8").endswith("新的一行\n") \
+        and len(main_log.read_text(encoding="utf-8").splitlines()) == 1
+    _real_replace = t.os.replace
+    def _locked_replace(a, b):
+        raise PermissionError(32, "另一个程序正在使用此文件")   # log -f / 编辑器占着备份
+    t.os.replace = _locked_replace
+    main_log.write_text("y" * 500, encoding="utf-8")            # 又超上限，但轮转会失败
+    t.log("占锁也要记上")
+    t.os.replace = _real_replace
+    locked_ok = ("占锁也要记上" in main_log.read_text(encoding="utf-8")
+                 and backup_log.read_text(encoding="utf-8") == "x" * 200)  # 备份没被动过
+finally:
+    t.LOG_FILE, t.LOG_ROTATE_BYTES = saved_log, saved_limit
+check("T47 日志超 5MB 轮转成 tappo_autochest.1.log（.log 结尾，不打挂离线测试的目录校验），"
+      "当前日志从头记；备份被占锁（log -f / 编辑器）时跳过这次轮转、追加照常、不丢日志不中断",
+      rotated and locked_ok)
+
+# ---- T48 Farmer：日限截断 + 同日持久化 + 跨天清停滞（日期/随机全部可控，断言精确） ----
+class FakeCDPFarm(FakeCDP):
+    """记下每批 increment 的 n"""
+
+    def __init__(self):
+        super().__init__()
+        self.batches = []
+
+    def eval(self, expr, await_promise=False):
+        if "incrementLocalClickCount" in expr:
+            self.batches.append(int(re.search(r"for \(let i = 0; i < (\d+)", expr).group(1)))
+            return 0
+        return super().eval(expr, await_promise)
+
+
+saved_cap = t.FARM_MAX_PER_DAY
+today = datetime.now().strftime("%Y-%m-%d")
+t.FARM_MAX_PER_DAY = 10
+import random as _random
+saved_randint, saved_uniform = _random.randint, _random.uniform
+_random.randint = lambda a, b: 6              # 每批想攒 6 次：只剩 2 次额度时必须截成 2
+_random.uniform = lambda a, b: 0.7
+try:
+    f = t.Farmer()
+    f.farmed_today = 8                       # 只剩 2 次额度
+    fc = FakeCDPFarm()
+    added = f.chunk(fc, seconds=30)          # 秒数给足：全靠日限截停
+    capped = (added == 2 and f.farmed_today == 10 and fc.batches == [2]
+              and f.chunk(FakeCDPFarm(), seconds=0.5) == 0)   # 攒满后再调用：一次也不攒
+    f2 = t.Farmer()
+    f2.day = today
+    f2.farmed_today = 123
+    f2.save_state()
+    f3 = t.Farmer()                          # 同日重启：计数读回来（日限不因重启翻倍）
+    reloaded = f3.day == today and f3.farmed_today == 123
+    # chunk 在每小批【sleep 之前】就落盘：save 和 sleep 交错出现且都以 save 打头
+    #（移除 chunk 内的 save_state 后，盘中读到的永远是 0，本断言必失败）
+    f6 = t.Farmer()
+    f6.day = today
+    f6.farmed_today = 0
+    events6 = []
+    real_save6 = f6.save_state
+    f6.save_state = lambda: (events6.append(("save", f6.farmed_today)), real_save6())[1]
+    real_sleep6 = time.sleep
+    time.sleep = lambda sec: (events6.append(("sleep", round(sec, 2))), None)[1]
+    try:
+        fc6 = FakeCDPFarm()
+        added6 = f6.chunk(fc6, seconds=0.4)
+    finally:
+        time.sleep = real_sleep6
+    early_persist = (added6 == 10
+                     and all(kind == "save" for kind, _ in events6[::2])   # 偶数位全是 save
+                     and all(kind == "sleep" for kind, _ in events6[1::2]) # 奇数位全是 sleep
+                     and events6[0] == ("save", 6))                        # 第 1 小批后立即落盘 6
+    bad_state = rot_dir / "watch2.json"
+    saved_watch = t.WATCH_STATE_FILE
+    t.WATCH_STATE_FILE = bad_state
+    bad_state.write_text(json.dumps({"left": 111.0, "farm": {"day": "2000-01-01", "count": 777}}),
+                         encoding="utf-8")
+    f4 = t.Farmer()
+    other_day = f4.farmed_today == 0         # 别的日子的计数不要
+    t.WATCH_STATE_FILE = saved_watch
+    f4b = t.Farmer()
+    f4b.day = "2000-01-01"
+    f4b.farmed_since_move = 999
+    f4b._roll_day()                          # 跨天：停滞累计一并清零
+    rolled = f4b.day == today and f4b.farmed_since_move == 0
+    # 跨午夜换日：chunk 【内部】的换日检查起作用——第 1 小批还记在旧日（2000-01-01），
+    # 第 2 小批前把"今天"翻页，新一天的量从 0 起记、不受旧日剩余额度影响；
+    # 返回值也只算今天攒的（昨天的量不加进今天的停滞账）
+    f5 = t.Farmer()
+    f5.day = "2000-01-01"
+    f5.farmed_today = 9                      # 旧日只剩 1 次额度：第 1 小批被截成 2 攒满旧日
+    fc5 = FakeCDPFarm()
+    flipped = {"done": False, "calls": 0}
+    real_roll = f5._roll_day
+
+    def roll_or_flip():
+        flipped["calls"] += 1
+        if flipped["calls"] == 2:             # 第 2 小批前（第 1 小批的 sleep 里）翻日
+            flipped["done"] = True
+            f5.day = today
+            f5.farmed_today = 0
+            f5.farmed_since_move = 0
+            return None
+        return None                           # 第 1 次仍按旧日；后续次数日期已对、真 roll 也是空转
+    f5._roll_day = roll_or_flip
+    added5 = f5.chunk(fc5, seconds=30)       # 秒数给足：旧日攒满（1 次）、翻日后新一天再攒满（6+4）
+    midnight = (flipped["done"] and f5.day == today and f5.farmed_today == 10
+                and fc5.batches == [1, 6, 4] and added5 == 10)   # 返回值只算今天攒的（6+4）
+finally:
+    t.FARM_MAX_PER_DAY = saved_cap
+    _random.randint, _random.uniform = saved_randint, saved_uniform
+check("T48 Farmer：每一批都按剩余日限截断（只剩 2 次额度时那批正好攒 2、攒满后再调用一次不攒）；"
+      "每小批检查换日（旧日的剩余额度不带到新一天）；当日计数在 sleep 前落盘、同日重启读回"
+      "（日限不翻倍）、别的日子不要；跨天连 farmed_since_move 一起清（昨天的账不判今天的停滞）",
+      capped and reloaded and other_day and rolled and midnight and early_persist
+      and t.Farmer.STATE_KEY == "farm")
+
+# ---- T50 双箱一批只刷一次战报（cycle 批末合并；open_one 单调默认仍刷） ----
+import report
+report.REPORT_FILE = _tmp / "batch_report.html"
+report.REPORT_FILE.write_text("old", encoding="utf-8")
+saved_refresh = report.refresh_if_exists
+refresh_calls = []
+report.refresh_if_exists = lambda *a, **k: (refresh_calls.append(1), saved_refresh(*a, **k))[1]
+try:
+    cdp = FakeCDPReads(fail_after=99)
+    cdp.buttons = [btn("left"), btn("right")]
+    ok_open_sides(cdp)
+    bo = t.Backoff()
+    opened = run(cdp, bo)
+    batch_calls = len(refresh_calls)
+    refresh_calls.clear()
+    cdp3 = fresh()
+    ok_open(cdp3)
+    t.open_one(cdp3, "left")                 # 直调 open_one：默认仍逐箱刷新（兼容单测/单轮）
+    direct_calls = len(refresh_calls)
+finally:
+    report.refresh_if_exists = saved_refresh
+    report.REPORT_FILE.unlink()
+check("T50 cycle 双箱一批：战报只在批末合并刷新一次（不是每箱一次）；直调 open_one 默认仍刷新",
+      opened is True and cdp.clicks == ["left", "right"] and batch_calls == 1 and direct_calls == 1)
+
+# ---- T51 旧弹窗串箱：点击前就挂着的同内容弹窗不采信，内容变了才采信 ----
+class FakeCDPStalePopup(FakeCDPReward):
+    """点击前页面上就挂着弹窗（上一箱的）：点击后读到的还是它（同一个内容）"""
+
+    def __init__(self, popup, body):
+        super().__init__(popup, body)
+        self.popup_live = True               # 一开始就挂着
+
+
+class FakeCDPSwapPopup(FakeCDPReward):
+    """点击前挂着旧弹窗 A，点击后弹出新的 B（内容不同）"""
+
+    def __init__(self, old_popup, new_popup, body):
+        super().__init__(new_popup, body)
+        self.old_popup, self.swapped = old_popup, False
+        self.popup_live = True
+
+    def eval(self, expr, await_promise=False):
+        res = super().eval(expr, await_promise)
+        if "chest-reward-popup" in expr:
+            return self.old_popup if not self.swapped else self.popup
+        if "btn.click()" in expr and res == "clicked":
+            self.swapped = True
+        return res
+
+cdp = FakeCDPStalePopup(POPUP, BODY)
+cdp.buttons = [btn("left")]
+ok_open(cdp)
+seen_ts = {(r["ts"], r["side"]) for r in rewards.load_history()}   # T29g 的假时钟记录 ts 特别大，
+opened, detail, reason = t.open_one(cdp, "left")                   # 排序后会压住 [-1]：按增量取新记录
+rec = next(r for r in rewards.load_history() if (r["ts"], r["side"]) not in seen_ts)
+check("T51 旧弹窗串箱：点击前就挂着的弹窗（和点击后读到的内容一模一样）不采信——"
+      "这一箱按接口响应记账（new 为未知，不拿旧弹窗的「重复/新增」标签冒充）",
+      opened is True and reason == "ok" and rec["item"] == "character_skin:role_1502_1001"
+      and rec["new"] is None)
+NEW_POPUP = {"src": "https://cdn.example/character_atlas/zz.png?v=1", "rarity": "rare",
+             "type": "character_skin", "label": "新角色！", "isNew": True}
+cdp = FakeCDPSwapPopup(POPUP, NEW_POPUP, BODY)
+cdp.buttons = [btn("left")]
+ok_open(cdp)
+seen_ts = {(r["ts"], r["side"]) for r in rewards.load_history()}
+opened, detail, reason = t.open_one(cdp, "left")
+rec = next(r for r in rewards.load_history() if (r["ts"], r["side"]) not in seen_ts)
+check("T51b 点击后弹出了【内容不同】的新弹窗：正常采信（记下它的「新增」标签，详情里标「新增」）",
+      opened is True and reason == "ok" and rec["new"] is True and "新增" in detail)
 
 failed = [n for n, c in results if not c]
 print(f"\n{len(results) - len(failed)}/{len(results)} 通过" + (f"，失败: {failed}" if failed else ""))

@@ -54,22 +54,39 @@ def _is_connection_error(exc):
     return isinstance(exc, OSError) and not isinstance(exc, urllib.error.URLError)
 
 
-def http_base():
-    global _base
-    if _base:
-        return _base
+def _probe(avoid=()):
+    """按顺序探测候选地址的 /json/version → (可用的地址或 None, 拿到过的 HTTP 状态或 None)。
+    avoid 里的地址排到最后才考虑：它刚刚在 /json/list 上失败过，先试别的候选，
+    别人都不行再用它（它的 /json/version 可能还是好的）。拿到过任何 HTTP 状态——
+    哪怕 4xx/5xx——都说明端口上有个活着的 HTTP 服务，这是「端口活着」的证据"""
     got_status = None
-    for b in CANDIDATE_BASES:
+    order = [b for b in CANDIDATE_BASES if b not in avoid] + [b for b in CANDIDATE_BASES if b in avoid]
+    for b in order:
         try:
             with _LOCAL_OPENER.open(b + "/json/version", timeout=3) as r:
                 if r.status == 200:
-                    _base = b
-                    return b
+                    return b, 200
                 got_status = r.status
         except urllib.error.HTTPError as e:
             got_status = e.code      # 端口活着、回了错误状态：不是不可达，是「答非所问」
         except Exception:
             continue
+    return None, got_status
+
+
+def http_base(avoid=(), evidence=None):
+    """探测/返回调试端口的基地址。avoid 里的地址最后才考虑（见 _probe）；
+    evidence 是一个 dict：探测中拿到过任何 HTTP 应答时会被标上 evidence["http"]=True，
+    调用方（get_targets）靠它区分「端口活着但不正常」和「端口真的没了」"""
+    global _base
+    if _base and _base not in avoid:
+        return _base                 # 缓存命中：这次没发探测，不构成新的应答证据
+    base, got_status = _probe(avoid)
+    if evidence is not None and got_status is not None:
+        evidence["http"] = True
+    if base:
+        _base = base
+        return base
     if got_status is not None:
         # 所有候选里至少有一个回了 HTTP：有别的东西占着这个端口（或 DevTools 病了），
         # 不能当端口失联去累计/杀应用，按普通连接失败处理
@@ -90,17 +107,33 @@ EVENT_BUFFER = 4000
 
 
 def get_targets():
-    last_conn_error = None
-    for attempt in (1, 2):
+    avoid = set()                       # 在 /json/list 上失败过的地址：重探时先试别的
+    evidence = {"http": False}          # 本次调用里拿到过任何 HTTP 应答（version 200 / 错误状态都算）：
+                                        # 证据跨轮保留——首轮 version 200、重探全拒也不许报端口失联
+    last_error = None
+    # 最多「候选数 + 1」轮：缓存命中算一轮，之后每失败一个地址就换下一个候选，
+    # 三个回环地址都会被试到（前两址 list 超时也继续试第三址）
+    for _attempt in range(len(CANDIDATE_BASES) + 1):
         try:
-            base = http_base()
+            base = http_base(avoid, evidence)
         except PortUnavailable:
+            if evidence["http"]:
+                # 首探拿到过 HTTP 应答（200 或 503 一类）、重探全拒：早先的证据仍在——
+                # 报真实失败，不算端口失联
+                raise last_error
             raise
-        except Exception:
-            # http_base 带着缓存命中后失败：清掉缓存把候选重新探一遍，别把缓存的协议族
-            # 当成唯一的可能（应用重启后端口可能换了 IPv4/IPv6）
+        except Exception as first_err:
+            # http_base 探测失败（比如 /json/version 回了 503、或缓存的协议族超时）：清掉
+            # 缓存把候选重新探一遍（应用重启后端口可能换了 IPv4/IPv6）。二次探测同样受
+            # 证据保护：全拒时只要本次调用里拿到过任何 HTTP 应答（首轮 200 或 503 都算），
+            # 报真实失败（还没有 last_error 就报首轮的原始异常）、绝不抛 PortUnavailable
             drop_base_cache()
-            base = http_base()
+            try:
+                base = http_base(avoid, evidence)
+            except PortUnavailable:
+                if evidence["http"]:
+                    raise last_error if last_error is not None else first_err
+                raise
         try:
             resp = _LOCAL_OPENER.open(base + "/json/list", timeout=5)     # 连接阶段
         except urllib.error.HTTPError:
@@ -108,17 +141,29 @@ def get_targets():
             raise                       # 端口活着但回了错误状态：不是端口不可达
         except Exception as e:
             drop_base_cache()
-            if not _is_connection_error(e):
-                raise
-            last_conn_error = e
-            continue                    # 缓存的协议族连不上了：清了缓存，下一轮把候选【真正重探】
+            avoid.add(base)             # 这个地址 /json/list 没成：下一轮把它排到最后、先试别的
+            last_error = e
+            # 这个地址刚刚还在应答吗？补一次 /json/version 当证据（缓存命中没探测过它）：
+            # 还活着就绝不能在后面报成端口失联去累计/杀应用
+            try:
+                with _LOCAL_OPENER.open(base + "/json/version", timeout=3):
+                    evidence["http"] = True
+            except urllib.error.HTTPError:
+                evidence["http"] = True
+            except Exception:
+                pass
+            continue
         try:
             with resp:
                 return json.load(resp)  # 读取阶段：拿到了 HTTP 200，正文超时/坏内容不算端口不可达
         except Exception:
             drop_base_cache()
             raise
-    raise PortUnavailable(f"调试端口失联（{CDP_PORT}，重探各候选后仍不可达: {last_conn_error!r})")
+    if evidence["http"]:
+        # 有候选给过 HTTP 应答（比如 /json/version 是 200、只是 /json/list 超时）：
+        # 端口明明活着，把真实失败原样交出去——绝不报成端口失联去累计/杀应用
+        raise last_error
+    raise PortUnavailable(f"调试端口失联（{CDP_PORT}，重探各候选后仍不可达: {last_error!r})")
 
 
 INSTALLER_ROUTE = "#/installer"
@@ -464,6 +509,36 @@ class CDP:
         out = list(self.events)
         self.events.clear()
         return out
+
+    def drain(self, timeout=0.05):
+        """把 socket 里已经到达的消息【尽量】读进事件缓冲（不发命令、不等回应）。
+        事件（Network.* 等）只在真正读 socket 时才会从内核缓冲进到 events 里：
+        take_events 自己不读 socket，迟到的消息要靠这个带短预算的读捞进来。
+        在截止时间内循环读帧（开 Network 域后一次背包请求就是 4~6+ 个事件帧，单帧读
+        会把 loadingFinished 留在内核缓冲里）；第一帧愿意等满预算，之后的帧只用
+        20ms 的短切片快速排空突发；读满 EVENT_BUFFER 帧、超时或断开就返回。
+        timeout<=0 视为 1ms（纯排空已到达的帧）。超时/断开/坏消息都安静返回"""
+        if timeout <= 0:
+            timeout = 0.001
+        deadline = time.monotonic() + timeout
+        got = 0
+        while got < EVENT_BUFFER:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break                   # 预算用完：一帧没等到就直接收工
+            slice_ = left if got == 0 else min(0.02, left)
+            try:
+                text = self._ws.recv(timeout=slice_)
+            except (socket.timeout, ConnectionClosed, OSError):
+                return
+            got += 1
+            try:
+                msg = json.loads(text)
+            except ValueError:
+                continue
+            if isinstance(msg, dict) and "id" not in msg:
+                self.events.append(msg)
+
     def eval(self, expr, await_promise=False):
         r = self.call("Runtime.evaluate", expression=expr, returnByValue=True, awaitPromise=await_promise)
         if r.get("exceptionDetails"):

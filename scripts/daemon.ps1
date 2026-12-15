@@ -41,7 +41,9 @@ function Start-DaemonViaTask {
 }
 
 function Register-Full {
-    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+    # Full account name (DOMAIN\user or COMPUTER\user): survives $env:USERNAME quirks on
+    # Microsoft/AzureAD-style accounts where the bare name does not identify the logon session.
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -User ([Security.Principal.WindowsIdentity]::GetCurrent().Name)
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
         -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 2)
     # Runs as the current user at normal privilege (no admin needed), only while that user is logged on.

@@ -92,29 +92,48 @@ def bag_summary(bag):
 # ---------------------------------------------------------------------------
 # 汇总
 # ---------------------------------------------------------------------------
+def log_volumes(log_file=None):
+    """守护日志的卷，按时间序（旧 → 新）：轮转出来的备份在前、当前日志在后。
+    守护按体积把主日志轮转成 tappo_autochest.1.log（单代备份）；这里两卷都读，
+    30 天窗口里的历史箱数一条不丢。哪卷不存在就跳过"""
+    main = Path(log_file) if log_file else LOG_FILE
+    backup = main.with_name(f"{main.stem}.1{main.suffix}")
+    out = []
+    if backup.is_file():
+        out.append(backup)
+    if main.is_file():
+        out.append(main)
+    return out
+
+
 def log_counts(days, log_file=None):
-    """从守护日志里数出每天开了几箱：{date: {"left": n, "right": n}}，只数 days 里的日子"""
+    """从守护日志里数出每天开了几箱：{date: {"left": n, "right": n}}，只数 days 里的日子。
+    按时间序读多卷（旧备份 → 当前日志），同一卷只读末尾 LOG_READ_LIMIT 字节"""
     wanted = set(days)
     out = {}
-    try:
-        path = Path(log_file) if log_file else LOG_FILE
-        size = path.stat().st_size
-        with open(path, "rb") as f:
-            if size > LOG_READ_LIMIT:
-                f.seek(size - LOG_READ_LIMIT)
-                f.readline()                      # 丢掉开头可能被截断的半行
-            for raw in f:
-                if OPEN_MARK not in raw:
-                    continue
-                m = OPEN_RE.match(raw.decode("utf-8", errors="replace"))
-                if not m:
-                    continue
-                d = datetime.strptime(m.group(1), "%Y-%m-%d").date()
-                if d in wanted:
-                    cell = out.setdefault(d, {"left": 0, "right": 0})
-                    cell[m.group(2)] += 1
-    except OSError:
-        return {}
+    for path in log_volumes(log_file):
+        try:
+            size = path.stat().st_size
+            with open(path, "rb") as f:
+                if size > LOG_READ_LIMIT:
+                    f.seek(size - LOG_READ_LIMIT)
+                    if f.tell() > 0:
+                        f.seek(f.tell() - 1)
+                        if f.read(1) != b"\n":
+                            f.readline()          # 落在行中间才丢半行；正好落在行首时
+                                                     # 那是一整行，不丢（精确落行首曾误丢过一行）
+                for raw in f:
+                    if OPEN_MARK not in raw:
+                        continue
+                    m = OPEN_RE.match(raw.decode("utf-8", errors="replace"))
+                    if not m:
+                        continue
+                    d = datetime.strptime(m.group(1), "%Y-%m-%d").date()
+                    if d in wanted:
+                        cell = out.setdefault(d, {"left": 0, "right": 0})
+                        cell[m.group(2)] += 1
+        except OSError:
+            continue                               # 某一卷读不了（正被轮转/占用）：读得到的卷照算
     return out
 
 
@@ -278,8 +297,10 @@ footer {color:var(--muted); font-size:12.5px; margin-top:44px; line-height:1.8;}
 
 def _img(src, local=None):
     """物品图片：缓存里有就用本地的文件（不联网），没有就用官方资源服务器上的地址。
+    地址先过 images.check_source 的白名单：不是官方图片服务器（或本机测试地址）上的
+    位图地址一律不进网页——物品表被改过/串进了奇怪的地址时，宁可这格没图。
     加载失败就不占地方（文件被删了、断网、地址过期）"""
-    if not src:
+    if not src or images.check_source(src)[0] is None:
         return ""
     return (f'<img src="{esc(local or src)}" alt="" loading="lazy" referrerpolicy="no-referrer" '
             'onerror="this.classList.add(\'off\')">')
@@ -609,9 +630,7 @@ def generate(path=None, now=None, days=DAYS, history=None, registry=None, log_fi
     data = build(history, registry, log_counts(days_list, log_file), now=today, days=days,
                  bag=rewards.load_bag(bag_file),
                  local=local_images(registry, image_dir, path.parent) if path.parent.exists() else {})
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(render(data), encoding="utf-8")
-    os.replace(tmp, path)
+    rewards._atomic_write_text(path, render(data))     # 同目录唯一临时文件 + 替换：并发/中断都不留半个文件
     return path, data
 
 

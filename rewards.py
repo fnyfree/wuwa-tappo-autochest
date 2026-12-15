@@ -226,9 +226,18 @@ class OpenCapture:
     def poll(self, deadline=None):
         """把调试连接里攒下的事件取出来看一眼：开箱接口、背包列表的响应落地了就取回正文
         （开箱的存进 self.data，背包的存进 self.bag）。返回奖励字段或 None。
-        deadline 给了时，取正文的全过程（可能一批请求）共摊这一个截止时间"""
+        deadline 给了时：先用剩余预算的一小段把 socket 里迟到的事件读进来
+        （take_events 自己不读 socket，不 drain 的话迟到的背包响应永远到不了事件
+        缓冲），取正文的全过程共摊这一个截止时间"""
         if not self.enabled:
             return None
+        if deadline is not None:
+            left = deadline - time.monotonic()
+            if left > 0:
+                try:
+                    self.cdp.drain(timeout=min(0.2, left))
+                except Exception:
+                    pass
         try:
             events = self.cdp.take_events()
         except Exception:
@@ -295,10 +304,13 @@ def parse_open_response(text):
 
 def parse_bag_response(text):
     """背包列表接口的响应正文 → [{key, type, rarity, quantity}]（只留这四项，只留持有数大于 0 的）；
-    不是这个接口的响应返回 None"""
+    不是这个接口的响应、或接口报错（code 不是成功码——错误响应常带空列表，
+    拿它当背包会把有效快照覆盖成空的）都返回 None"""
     try:
         obj = json.loads(text)
     except (TypeError, ValueError):
+        return None
+    if not isinstance(obj, dict) or obj.get("code") not in (0, "0", None, 200, "200", "success"):
         return None
     data = obj.get("data") if isinstance(obj, dict) else None
     if not isinstance(data, list):
@@ -682,42 +694,80 @@ def record_opening(cdp, side, api=None, popup=None, ts=None,
             with registry_lock(registry_path):
                 registry = load_registry(registry_path, strict=True)
                 items, alias = registry["items"], registry["alias"]
+                dirty = False            # 登记表有没有实际变化：稳定期开出的都是已知重复物品，
+                                         # 什么都不变就不重写那 100+ KB 的文件
+                alias_conflict = False     # 图片别名指着【另一件正式物品】：这张弹窗疑似串箱的旧弹窗，
+                                          # 它的任何字段（图片/类型/稀有度）都不许再碰这一箱的记录
                 if a:
                     key = a["key"]
                     if path:
                         old = alias.get(path)
                         if old and old != key and old.startswith("img:") and old in items:
-                            # 之前只在弹窗里见过它（记成了 img:…）：把那条临时记录并进正式条目
+                            # 之前只在弹窗里见过它（记成了 img:…）：把那条临时记录并进正式条目。
+                            # 接口先落（权威来源）：type 和 rarity 都以接口为准，临时条目
+                            # 只补接口没有的字段（图片），不被旧类型/稀有度压过
                             entry = items.setdefault(key, {})
+                            if a.get("type"):
+                                entry["type"] = a["type"]
+                                dirty = True
+                            if a.get("rarity"):
+                                entry["rarity"] = a["rarity"]
+                                dirty = True
                             for field in ("image", "type", "rarity"):
                                 if items[old].get(field) and not entry.get(field):
                                     entry[field] = items[old][field]
+                                    dirty = True
                             entry["first"] = min(entry.get("first", ts), items[old].get("first", ts))
                             del items[old]
-                        alias[path] = key
+                            dirty = True
+                        elif old and old != key and old in items:
+                            alias_conflict = True
+                        if not alias_conflict and alias.get(path) != key:
+                            # 正常补上 / 归并临时条目。已指向另一件正式物品的别名不重绑
+                            alias[path] = key
+                            dirty = True
                 elif path and path in alias:
                     key = alias[path]                # 接口没抓到，但这张图片之前见过
                 else:
                     key = p.get("key") if p else None
+                if alias_conflict:
+                    new = None        # 冲突的旧弹窗连「新增/重复」标签都不可信：不写进历史
                 if key:
+                    is_new_item = key not in items
                     item = items.setdefault(key, {})
-                    # 只补空缺，不用新读到的覆盖已有的（名称、图片一旦有了就不会变）
-                    for src, dst in (("src", "image"), ("type", "type"), ("rarity", "rarity")):
-                        if p and p.get(src) and not item.get(dst):
-                            item[dst] = p[src]
-                    if a and a.get("rarity") and not item.get("rarity"):
-                        item["rarity"] = a["rarity"]
-                    if a and a.get("id"):
-                        item.setdefault("id", a["id"])
-                    item.setdefault("first", record["ts"])
-                    if path:
-                        alias.setdefault(path, key)
+                    if is_new_item:
+                        dirty = True
+                    # 接口字段优先（权威来源）：类型和稀有度都先落接口的，弹窗只补剩下的
+                    # 空缺——串箱的旧弹窗带错的类型/稀有度时，盖不过接口的说法
+                    if a:
+                        for field in ("type", "rarity"):
+                            if a.get(field) and not item.get(field):
+                                item[field] = a[field]
+                                dirty = True
+                    # 别名冲突时彻底丢弃弹窗信息：图片/类型/稀有度一个都不抄（旧弹窗的
+                    # 图片会把新物品永久挂错图）
+                    if p and not alias_conflict:
+                        for src, dst in (("src", "image"), ("type", "type"), ("rarity", "rarity")):
+                            if p.get(src) and not item.get(dst):
+                                item[dst] = p[src]
+                                dirty = True
+                    if a and a.get("id") and "id" not in item:
+                        item["id"] = a["id"]
+                        dirty = True
+                    if "first" not in item:
+                        item["first"] = record["ts"]
+                        dirty = True
+                    if path and not alias_conflict and path not in alias:
+                        alias[path] = key
+                        dirty = True
                     if a and not item.get("name"):
                         dictionary = dictionary if dictionary is not None else names()
                         name = dictionary.ensure(cdp).display_name(a["type"], a["name"]) if dictionary else ""
                         if name:
                             item["name"] = name
-                    save_registry(registry, registry_path)
+                            dirty = True
+                    if dirty:
+                        save_registry(registry, registry_path)
         except Exception as e:
             # 登记表这一节的任何意外（含内层结构没料到的形状）都只影响表：
             # 原文件不动、错误说明带回去，历史照常追加

@@ -150,12 +150,34 @@ def load_config():
     return None
 
 
+LOG_ROTATE_BYTES = 5 * 1024 * 1024       # 主日志超过 5 MB 就轮转（战报/统计会连着备份一起读，不丢历史）
+
+
+def _log_backup_file():
+    """轮转的备份名（<主日志名>.1.log）：后缀必须是 .log 结尾（.log.1 会打挂离线测试的
+    目录校验）。跟着 LOG_FILE 动态派生——测试里改了 LOG_FILE，轮转目标也跟着走"""
+    return LOG_FILE.with_name(f"{LOG_FILE.stem}.1{LOG_FILE.suffix}")
+
+
+def _rotate_log_if_needed():
+    """主日志超过上限就轮转成备份（单代备份，替换旧的）。独立容错：被 log -f /
+    编辑器占着锁（Windows 上 os.replace 会 PermissionError）就跳过这次轮转，
+    照常往当前日志追加——轮转失败绝不中断守护、不丢日志"""
+    try:
+        if LOG_FILE.stat().st_size < LOG_ROTATE_BYTES:
+            return
+        os.replace(LOG_FILE, _log_backup_file())
+    except OSError:
+        pass
+
+
 def log(msg):
     line = f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {msg}"
     try:
         print(line, flush=True)        # pythonw 下 stdout 是 None，print 自己就是空操作
     except (OSError, ValueError):
         pass                           # 控制台编码兜不住某个字符时别打断守护：文件日志照常写
+    _rotate_log_if_needed()            # 写之前先试轮转：失败也只是这轮不转，追加照常
     try:
         with open(LOG_FILE, "a", encoding="utf-8") as f:
             f.write(line + "\n")
@@ -458,9 +480,9 @@ def _read_popup(cdp):
         return None
 
 
-def _record_opening(cdp, side, api, popup, ts, bag=None):
+def _record_opening(cdp, side, api, popup, ts, bag=None, refresh=True):
     """开箱成功后：把这一箱开了什么写进本地记录，顺手存一份背包快照（页面刷新背包的响应已经到手的话），
-    再刷新战报网页（如果用户生成过）。
+    再刷新战报网页（如果用户生成过；refresh=False 时这一步留给调用方批末合并做）。
     到这里开箱已经完成，所以后面出任何错都只记一行日志。返回 (给日志看的一句话, 出错说明或 None)"""
     mod = _rewards()
     if mod is None:
@@ -471,7 +493,7 @@ def _record_opening(cdp, side, api, popup, ts, bag=None):
             mod.save_bag(bag, time.time())       # 先存快照再刷新战报，战报里才是最新的背包
         except Exception as e:
             log(f"背包快照没存上（不影响开箱）：{e!r}")
-    if err is None:
+    if err is None and refresh:
         try:
             import report
             report.refresh_if_exists()
@@ -520,8 +542,9 @@ def _apply_call_budget(cdp, left):
     return True
 
 
-def open_one(cdp, side):
+def open_one(cdp, side, refresh_report=True):
     """点击宝箱按钮并核对开箱记录（余额扣减/就绪时间戳变化）。
+    refresh_report=False 时开箱成功后不逐箱刷新战报（守护的双箱循环批末合并刷一次）。
     没有记录就再点一次，最多 3 次。返回 (是否成功, 详情, 原因)，原因有四种：
       ok      开成了
       logout  登录态【显式】没了（loggedIn 读出来是 False：令牌过期，或页面正在重载）
@@ -559,6 +582,10 @@ def open_one(cdp, side):
                 capture.start()        # 要在点击之前打开 Network 域，才看得到页面自己发出的开箱请求
             except Exception:
                 capture = None
+        # 点击前先看一眼弹窗：已经有一个弹窗挂在页面上时，点击后读到和它一模一样的
+        # 内容多半是上一箱的旧弹窗（双箱相隔几秒、弹窗停留 2.5 秒，会串箱）——不采信，
+        # 这一箱的内容以接口响应为准（弹窗只在接口没有时兜底）
+        stale_popup = _read_popup(cdp)
         for attempt in range(1, 4):
             note = ""                # 每次尝试重开一份：别把上一轮的 no-button 说明带到这一轮
             last_unknown = True      # 点击后还没拿到任何可比读数前默认"未知"：慢点击把预算耗在
@@ -596,8 +623,10 @@ def open_one(cdp, side):
                 if popup is None or not popup.get("label"):
                     if _apply_call_budget(cdp, budget_left()):
                         snap = _read_popup(cdp)
-                        if snap and (snap.get("label") or popup is None):
-                            popup = snap            # 优先留带"新增/重复"标签的那一眼
+                        if snap and (snap.get("label") or popup is None) \
+                                and (stale_popup is None or snap != stale_popup):
+                            popup = snap            # 优先留带"新增/重复"标签的那一眼；和点击前
+                                                    # 一模一样的弹窗是旧弹窗，不采信
                 if capture is not None:
                     try:
                         if _apply_call_budget(cdp, budget_left()):
@@ -635,6 +664,16 @@ def open_one(cdp, side):
                     if (consume_moved or ts_moved) and found_tick is None:
                         found_tick, found_at = tick, time.time()
                         after = snap     # 锁定确认态基线：之后宽限期里再超时/异常也不翻盘
+                    # 状态查询之后立即 poll（含刚确认开箱的那一拍——那正是最该捞响应的时候）：
+                    # 开箱/背包的响应常常正好在这时候落地，take_events 自己不读 socket，
+                    # 得靠 poll 里带短预算的 drain 捞进来。放在分支末尾、不再判 after：
+                    # 条件写反会让确认那一拍恰好跳过 poll
+                    if capture is not None:
+                        try:
+                            if _apply_call_budget(cdp, budget_left()):
+                                api = capture.poll(deadline=budget_deadline) or api
+                        except Exception:
+                            pass
                 # 确认开成之后：弹窗和接口响应都到手了就走；还差一样就再等一小会儿（最多 3 秒）
                 if found_tick is not None and ((popup is not None and api is not None)
                                               or tick - found_tick >= int(POPUP_GRACE_SEC / OPEN_POLL_SEC)):
@@ -653,18 +692,26 @@ def open_one(cdp, side):
                 if capture is not None:
                     try:
                         bag_deadline = time.monotonic() + BAG_WAIT_SEC   # 背包等待自己的绝对截止时间
-                        for _ in range(int(BAG_WAIT_SEC / OPEN_POLL_SEC)):
+                        got_first = False
+                        # 多给一轮：页面开一箱常刷两次背包（第二份才是最新的），第一份到手后
+                        # 还要再等一个间隔收第二份——poll 会把后到的覆盖成 self.bag；一个间隔
+                        # 没有更新就收工。轮数有界，绝不无限自旋
+                        for _ in range(int(BAG_WAIT_SEC / OPEN_POLL_SEC) + 1):
                             if capture.bag is not None:
-                                break
+                                if got_first:
+                                    break    # 一个间隔过去没有更新：收工
+                                got_first = True
                             left = bag_deadline - time.monotonic()
                             if left <= 0:
                                 break
                             time.sleep(min(OPEN_POLL_SEC, left))
-                            capture.poll(deadline=bag_deadline)
+                            api = capture.poll(deadline=bag_deadline) or api   # 等背包期间迟到的
+                                                                              # 开箱 API 也收进来
                         bag = capture.bag
                     except Exception:
                         bag = None
-                text, err = _record_opening(cdp, side, api, popup, found_at, bag=bag)
+                text, err = _record_opening(cdp, side, api, popup, found_at, bag=bag,
+                                            refresh=refresh_report)
                 if err:
                     log(err)
                 # "下次可开"按本地冷却估算。页面里的 *_treasure_chest 字段不能用：
@@ -711,10 +758,17 @@ WATCH_STATE_FILE = HERE / "tappo_watch_state.json"
 
 
 def save_watch_state():
-    """开箱时刻存盘：守护/电脑重启后无需重新摸 30 分钟节奏"""
+    """开箱时刻存盘：守护/电脑重启后无需重新摸 30 分钟节奏。
+    读改写：文件里还有别的键（Farmer 的当日计数）时一并保留"""
     try:
-        WATCH_STATE_FILE.write_text(
-            json.dumps(open_one.last_open), encoding="utf-8")
+        try:
+            data = json.loads(WATCH_STATE_FILE.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        data.update(open_one.last_open)
+        WATCH_STATE_FILE.write_text(json.dumps(data), encoding="utf-8")
     except OSError:
         pass
 
@@ -776,14 +830,46 @@ class Farmer:
         self.last_total = None       # 上次观察到的服务端入账总数
         self.farmed_since_move = 0   # 总数上次增长以来累计攒了多少
         self.disabled_reason = None
+        self.load_state()            # 同日重启：把今天的计数读回来（日限不因重启翻倍）
+
+    STATE_KEY = "farm"          # watch state 文件里的键：当日计数存这里
 
     def _roll_day(self):
         today = datetime.now().strftime("%Y-%m-%d")
         if today != self.day:
             self.day = today
             self.farmed_today = 0
+            self.farmed_since_move = 0      # 跨天也清停滞累计：服务端半夜入账是常态，别拿昨天的账判今天的停滞
             self.disabled_reason = None
             log("新的一天，自动攒字元计数已重置")
+            self.save_state()
+
+    def save_state(self):
+        """当日攒了多少次存进 watch state 文件（读改写、保留其它键）：守护同日重启
+        不把日限计数归零——归零了等于日限翻倍"""
+        try:
+            try:
+                data = json.loads(WATCH_STATE_FILE.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                data = {}
+            if not isinstance(data, dict):
+                data = {}
+            data[self.STATE_KEY] = {"day": self.day, "count": self.farmed_today}
+            WATCH_STATE_FILE.write_text(json.dumps(data), encoding="utf-8")
+        except OSError:
+            pass
+
+    def load_state(self):
+        """启动时把同日的计数读回来（别的日子的不要）"""
+        try:
+            data = json.loads(WATCH_STATE_FILE.read_text(encoding="utf-8"))
+            farm = data.get(self.STATE_KEY) if isinstance(data, dict) else None
+            if isinstance(farm, dict) and farm.get("day") == self.day \
+                    and isinstance(farm.get("count"), int) and farm["count"] > 0:
+                self.farmed_today = farm["count"]
+                log(f"已载入今日攒字元计数: {self.farmed_today}（日限 {FARM_MAX_PER_DAY}）")
+        except (OSError, ValueError, AttributeError):
+            pass
 
     def effective_balance(self, state):
         local = state.get("local") or 0
@@ -791,12 +877,17 @@ class Farmer:
 
     def chunk(self, cdp, seconds):
         """在一次轮询周期内以拟人速率攒一小批，返回本次增加的次数。
-        节奏：每 0.7~1.4 秒攒 2~6 次，平均约 3.8 次/秒，相当于手速点击"""
+        节奏：每 0.7~1.4 秒攒 2~6 次，平均约 3.8 次/秒，相当于手速点击。
+        每一批都按剩余日限截断（攒够日限立刻收手），末次的歇息也钳在本轮剩余时间里"""
         import random
         added = 0
         end = time.time() + seconds
+        added_today = {}               # 按天分账：跨午夜的小批各记各的日子
         while time.time() < end:
-            n = random.randint(2, 6)
+            self._roll_day()            # 每一小批都看一眼换日：跨午夜后新一天的量记不到昨天头上
+            n = min(random.randint(2, 6), max(0, FARM_MAX_PER_DAY - self.farmed_today))
+            if n <= 0:
+                break                   # 今天的日限攒满了
             try:
                 cdp.eval(INCR_JS_TMPL % n)
             except Exception as e:
@@ -804,8 +895,13 @@ class Farmer:
                 break
             added += n
             self.farmed_today += n
-            time.sleep(random.uniform(0.7, 1.4))
-        return added
+            added_today[self.day] = added_today.get(self.day, 0) + n   # 记进【这一批所在的日子】
+            self.save_state()           # sleep 之前就落盘：sleep 中断/守护重启不丢这一轮的计数
+            time.sleep(min(random.uniform(0.7, 1.4), max(0.0, end - time.time())))
+        # 返回值只算【今天】攒的量：supervise 会把它加进 farmed_since_move 对当天的入账
+        # 对账，昨天攒的量混进来会把跨午夜当成假停滞。跨午夜时昨天那部分量仍记在
+        # farmed_today（已按 _roll_day 分账落盘），只是不进今天的停滞账
+        return added_today.get(self.day, 0)
 
     def supervise(self, state, added):
         """入账监督：服务端总数在涨=正常；攒了很多总数却不动=真停滞，停止并告警。
@@ -922,9 +1018,11 @@ class Backoff:
             d.clear()
 
 
-def cycle(cdp, once=False, backoff=None, farmer=None, watch=None, loop_t0=None):
+def cycle(cdp, once=False, backoff=None, farmer=None, watch=None, loop_t0=None, refresh_report=True):
     """一轮检查；返回是否开了箱。
-    watch/loop_t0 由主循环传入（本轮是否盯箱、本轮起始时刻），用于控制本轮攒字元时长"""
+    watch/loop_t0 由主循环传入（本轮是否盯箱、本轮起始时刻），用于控制本轮攒字元时长。
+    refresh_report=True（默认）时：循环里每箱开完不逐箱刷新战报，批末开了箱才合并刷一次——
+    双箱同开时少刷一遍 400KB 的网页，也不会漏掉第二箱（不做 mtime 节流）"""
     state = read_state(cdp)
     if not state or not state.get("loggedIn"):
         # 页面启动初期 userInfo 尚未加载，单次读不到≠掉登录：连续 3 轮（约45秒）
@@ -1014,7 +1112,7 @@ def cycle(cdp, once=False, backoff=None, farmer=None, watch=None, loop_t0=None):
             if balance < CLICK_COST:
                 log("仍不足，下一轮继续攒 —— 打字/点击桌宠也能攒字元")
                 continue
-        ok, detail, reason = open_one(cdp, side)
+        ok, detail, reason = open_one(cdp, side, refresh_report=False)
         log(detail)
         if ok:
             opened = True
@@ -1038,6 +1136,12 @@ def cycle(cdp, once=False, backoff=None, farmer=None, watch=None, loop_t0=None):
         # logout / error：不退避——重新登录、重连之后下一轮就会再试
         if once:
             break
+    if opened and refresh_report:
+        try:                                  # 批末合并刷新一次战报（本轮两箱只刷一遍，一箱也不少）
+            import report
+            report.refresh_if_exists()
+        except Exception as e:
+            log(f"刷新战报网页失败（不影响开箱）：{e!r}")
     return opened
 
 
@@ -1062,9 +1166,9 @@ def _launch_and_connect():
         connect_with_retry._fail_streak = 0
         return cdp
     except Exception as e:
-        if _TARGET_PENDING_MARK in str(e):
-            # 应用刚拉起、宠物页还没挂上：这是「目标待定」，不是端口失联——
-            # 旧计数（拉起前攒下的端口失联轮数）必须清零，留着会误触发接管强杀
+        if not isinstance(e, PortUnavailable):
+            # 拉起之后连不上但不是「端口不可达」（目标待定、握手失败……都算）：端口
+            # 方向是活的，旧计数（拉起前攒下的端口失联轮数）必须清零，留着会误触发接管强杀
             connect_with_retry._fail_streak = 0
         log(f"启动后仍连不上调试端口: {e}")
         return None
@@ -1136,8 +1240,9 @@ def connect_with_retry():
             connect_with_retry._fail_streak = 0
             return cdp
         except Exception as e:
-            if _TARGET_PENDING_MARK in str(e):
-                # 同 _launch_and_connect：接管重拉后的「目标待定」不是端口失联，清零旧计数
+            if not isinstance(e, PortUnavailable):
+                # 同 _launch_and_connect：接管重拉后只要不是「端口不可达」，就不是端口失联，
+                # 清零旧计数
                 connect_with_retry._fail_streak = 0
             log(f"重启后仍连不上: {e}")
             return None
@@ -1189,6 +1294,16 @@ def _throttled_log(key, msg, every=600):
 _throttled_log._ts = {}
 
 
+def _final_report_refresh():
+    """退出前补刷一次战报：批末刷新之后万一又开了箱（或刷新失败过），退出前把网页
+    追上最新（文件不存在就什么都不做）"""
+    try:
+        import report
+        report.refresh_if_exists()
+    except Exception:
+        pass
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--once", action="store_true", help="只检查一轮（测试）")
@@ -1232,6 +1347,7 @@ def main():
                     log("Tappo 已被关闭（非守护所为），守护跟随退出，不再复活宠物。"
                         "想恢复：双击「重启守护.bat」或运行 python tappo.py start（会一并把宠物带起来），"
                         "或重启电脑由计划任务自动拉起。")
+                    _final_report_refresh()       # 退出前把战报追上最新
                     return
                 time.sleep(30)
                 continue
@@ -1257,6 +1373,7 @@ def main():
                     time.sleep(next_sleep())
         except KeyboardInterrupt:
             log("收到退出信号，bye")
+            _final_report_refresh()               # 退出前把战报追上最新
             return
         except Exception:
             log("未捕获异常:\n" + traceback.format_exc())

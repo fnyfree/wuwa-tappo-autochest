@@ -164,9 +164,17 @@ def sync(registry, image_dir=None, opener=None, agent=UA, pause=PAUSE_SEC, limit
             time.sleep(pause)
         try:
             raw = fetch(url, opener, agent, direct)
-            tmp = image_dir / (cache_name(url) + ".tmp")
-            tmp.write_bytes(raw)                     # 先写临时文件再替换：取到一半断电不会留下半个文件
-            os.replace(tmp, image_dir / cache_name(url))
+            final = image_dir / cache_name(url)
+            tmp = final.with_name(f"{final.name}.{os.getpid()}.{os.urandom(4).hex()}.tmp")
+            try:
+                tmp.write_bytes(raw)                 # 唯一临时文件（pid+随机）：并发跑也不共抢一个 .tmp；
+                os.replace(tmp, final)               # 取到一半断电不会留下半个文件
+            except OSError:
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+                raise
             out["downloaded"] += 1
         except (ImageError, OSError) as e:
             out["failed"] += 1

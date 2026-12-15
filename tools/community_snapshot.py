@@ -72,7 +72,8 @@ def snapshot(out_dir, merged, server, repo, image, when):
     out_dir.mkdir(parents=True, exist_ok=True)
     for name, text in files.items():                  # 和别的数据文件一样：先写临时文件再替换
         tmp = out_dir / (name + ".tmp")
-        tmp.write_text(text, encoding="utf-8", newline="\n")
+        with tmp.open("w", encoding="utf-8", newline="\n") as f:   # write_text(newline=) 要 3.10：3.8/3.9 用 open
+            f.write(text)
         os.replace(tmp, out_dir / name)
     return True
 

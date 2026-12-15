@@ -35,6 +35,62 @@ function Find-PythonW {
     throw "Python 3 was not found. Install it from https://www.python.org/downloads/ (tick 'Add python.exe to PATH'), or pass -PythonW <path to pythonw.exe>."
 }
 
+function Split-CommandLine {
+    # Split a command line into tokens honouring double quotes, so paths with spaces
+    # like "C:\Program Files\...\python.exe" "D:\my dir\tappo_autochest.py" survive.
+    param([string]$CommandLine)
+    $toks = @()
+    $cur = ''
+    $inQuote = $false
+    foreach ($ch in $CommandLine.ToCharArray()) {
+        if ($ch -eq '"') { $inQuote = -not $inQuote; $cur += $ch }
+        elseif (($ch -eq ' ' -or $ch -eq "`t") -and -not $inQuote) {
+            if ($cur -ne '') { $toks += $cur; $cur = '' } }
+        else { $cur += $ch }
+    }
+    if ($cur -ne '') { $toks += $cur }
+    return $toks
+}
+
+function Get-TokenFileName {
+    # Base name of a (possibly quoted) token, without [IO.Path]::GetFileName: on PS 5.1
+    # that throws for tokens containing characters illegal in paths (< > | and friends,
+    # which command lines can absolutely contain). Regex fallback of the same semantics.
+    param([string]$Token)
+    $t = $Token.Trim('"')
+    if ($t -match '[<>|]') { return $null }
+    $m = [regex]::Match($t, '(?:^|[\\/])([^\\/]+)$')
+    if ($m.Success) { return $m.Groups[1].Value }
+    return $t
+}
+
+function Test-DaemonCommandLine {
+    # Does this python command line run THE daemon script? Quote-aware token split,
+    # then: skip the interpreter (python / python.exe / pythonw / pythonw.exe) and its
+    # switches; -c and -m take a VALUE that is not a script, so the first of them ends
+    # the scan as "not the daemon"; value-taking options like -X / -W / -E skip their
+    # following argument. The first remaining token is the script - its base name must
+    # be EXACTLY 'tappo_autochest.py'.
+    param([string]$CommandLine)
+    if (-not $CommandLine) { return $false }
+    $toks = @(Split-CommandLine $CommandLine | ForEach-Object { $_.Trim('"') } |
+        Where-Object { $_ -ne '' })
+    $skipNext = $false
+    foreach ($tok in $toks) {
+        if ($skipNext) { $skipNext = $false; continue }
+        $name = Get-TokenFileName $tok
+        if ($name -eq $null) { return $false }
+        if ($name -match '^python(w)?(\.exe)?$') { continue }
+        if ($tok.StartsWith('-')) {
+            if ($tok -eq '-c' -or $tok -eq '-m') { return $false }
+            if ($tok -match '^-[WX]$') { $skipNext = $true }   # -X / -W take a value
+            continue
+        }
+        return ($name -eq 'tappo_autochest.py')
+    }
+    return $false
+}
+
 function Get-DaemonProcess {
     # Daemons started from THIS project folder, matched by the full script path: a second copy
     # of the project elsewhere is left alone (its daemon holds the same single-instance lock).
@@ -52,7 +108,7 @@ function Stop-Daemon {
     if ($task) { Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue }
     if ($AnyFolder) {
         $procs = @(Get-CimInstance Win32_Process |
-            Where-Object { $_.Name -match '^python(w)?\.exe$' -and $_.CommandLine -like '*tappo_autochest*' })
+            Where-Object { $_.Name -match '^python(w)?\.exe$' -and (Test-DaemonCommandLine $_.CommandLine) })
     } else {
         $procs = @(Get-DaemonProcess)
     }

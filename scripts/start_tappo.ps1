@@ -5,6 +5,7 @@
 # otherwise the exe elevates and loses this env var. `python tappo.py install` sets that flag
 # (and the daemon refuses to launch without it, so no UAC prompt pops up).
 param([string]$Exe = '')
+$ErrorActionPreference = 'Stop'    # a failed launch must fail the script, not exit 0 silently
 . (Join-Path $PSScriptRoot 'common.ps1')
 if (-not $Exe) { $Exe = Resolve-TappoExe }
 

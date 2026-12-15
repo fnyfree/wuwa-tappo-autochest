@@ -15,6 +15,12 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+for _stream in (sys.stdout, sys.stderr):   # 默认 GBK 控制台/管道打不出「・」(U+30FB) 会崩，统一按 UTF-8 容错输出
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import cdp as c
 
@@ -641,17 +647,116 @@ try:
     c.drop_base_cache()
     eslow = raises(Exception, c.get_targets)
     slow_ok = isinstance(eslow, socket.timeout) and not isinstance(eslow, c.PortUnavailable)
+
+    # 缓存地址的 /json/version 是 200、/json/list 却等不到响应头（超时）：
+    # 重探要先试【别的】候选——备用地址能用就换过去拿到列表（重选同址必失败）
+    class _FakeListHeaderTimeoutOpener:
+        """/json/version 一律 200；/json/list 只有 localhost 应答（working=True 时），
+        其余一律响应头超时"""
+
+        def __init__(self, working_backup):
+            self.working_backup = working_backup
+            self.asked = []
+
+        def open(self, url, timeout=None):
+            self.asked.append(url)
+
+            class _R:
+                status = 200
+
+                def read(self):
+                    return b"{}"
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return False
+
+            if "/json/version" in url:
+                return _R()
+            if self.working_backup and url.startswith("http://localhost:"):
+                class _L:
+                    status = 200
+
+                    def read(self):
+                        return b'[{"type":"page","url":"http://tauri.localhost/#/","webSocketDebuggerUrl":"ws://p","id":"p"}]'
+
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *a):
+                        return False
+
+                return _L()
+            raise socket.timeout("/json/list 响应头超时")
+
+    slowhdr = _FakeListHeaderTimeoutOpener(working_backup=True)
+    c._LOCAL_OPENER, c._base = slowhdr, "http://127.0.0.1:9223"
+    targets2 = c.get_targets()
+    hdr_backup_ok = (bool(targets2) and targets2[0]["id"] == "p"
+                     and c._base == "http://localhost:9223")      # 真换到了备用地址
+    # 备用也等不到响应头：version 200 是「端口活着」的证据 → 原样抛超时，不报 PortUnavailable
+    slowhdr2 = _FakeListHeaderTimeoutOpener(working_backup=False)
+    c._LOCAL_OPENER, c._base = slowhdr2, "http://127.0.0.1:9223"
+    ehdr = raises(Exception, c.get_targets)
+    hdr_evidence_ok = isinstance(ehdr, socket.timeout) and not isinstance(ehdr, c.PortUnavailable)
+
+    # 间歇失联：首探 /json/version 200、/json/list 超时，随后重探【全部拒绝】——
+    # 早先的 200 仍是「端口活过」的证据，必须把原超时交出去，绝不报 PortUnavailable
+    #（否则三轮就凑满失联计数误触接管强杀）
+    class _FakeFlakyOpener:
+        """version 在第 1 次调用返回 200，之后一律连接拒绝；/json/list 一律响应头超时"""
+
+        def __init__(self):
+            self.version_calls = 0
+
+        def open(self, url, timeout=None):
+            if "/json/version" in url:
+                self.version_calls += 1
+                if self.version_calls > 1:
+                    raise urllib.error.URLError(ConnectionRefusedError(10061, "突然没了"))
+                class _R:
+                    status = 200
+                    def read(self):
+                        return b"{}"
+                    def __enter__(self):
+                        return self
+                    def __exit__(self, *a):
+                        return False
+                return _R()
+            raise socket.timeout("/json/list 响应头超时")
+
+    c._LOCAL_OPENER, c._base = _FakeFlakyOpener(), None
+    c.drop_base_cache()
+    eflaky = raises(Exception, c.get_targets)
+    flaky_ok = isinstance(eflaky, socket.timeout) and not isinstance(eflaky, c.PortUnavailable)
 finally:
     c._LOCAL_OPENER, c._base = saved_opener, saved_base
     c.drop_base_cache()
 check("C33 端口可达性精确分流：HTTP 503（有 HTTP 应答）→ RuntimeError 不算端口失联（不累计、不杀应用）；"
       "所有候选连接层被拒 → PortUnavailable；缓存协议族失联 → 清缓存后【真正重探】其余候选并换到活的族"
       "拿到目标列表（只清缓存不重探/只探首候选必失败）；HTTP 200 后正文读取超时 → 原样超时异常，"
-      "不算 PortUnavailable（不会三轮正文超时就误触发接管）",
+      "不算 PortUnavailable（不会三轮正文超时就误触发接管）；缓存地址 version 200 而 /json/list 响应头"
+      "超时 → 重探跳过它先试备用（备用可用即切换，删掉 avoid 必失败）；备用也不行时按 version 200 的证据"
+      "抛真实超时、绝不报 PortUnavailable",
       isinstance(e503, RuntimeError) and not isinstance(e503, c.PortUnavailable)
       and "503" in str(e503)
       and isinstance(eref, c.PortUnavailable) and reprobe_ok
-      and isinstance(etgt, c.PortUnavailable) and slow_ok)
+      and isinstance(etgt, c.PortUnavailable) and slow_ok
+      and hdr_backup_ok and hdr_evidence_ok and flaky_ok)
+
+
+# ---- C34 drain：不发命令、带短预算把 socket 里迟到的事件【一次排空多帧】读进缓冲 ----
+_evs = [stext({"method": "Network.requestWillBeSent", "params": {"requestId": f"late{i}"}}) for i in range(3)]
+with fake_wire([resp(1, {"v": 1}), *_evs, "timeout", resp(2, {"v": 2})]) as (d, sock):
+    got1 = d.call("X")                                     # resp1 已消费；3 个事件帧还躺在 socket 里
+    multi = d.drain(timeout=0.05) is None and len(d.take_events()) == 3   # 一次 drain 排空多帧
+    got2 = d.call("X")                                     # 队列里的 resp2 照常可用（drain 没吃它）
+    quiet = d.drain(timeout=0.01) is None and d.take_events() == []       # 没有新消息：安静返回
+check("C34 drain 在预算内循环读帧：一次调用排空已到达的多帧事件（4~6 帧的背包突发不再把 "
+      "loadingFinished 留在内核缓冲）；响应类消息自然丢弃、后续调用不受影响；没有新消息时安静返回",
+      multi and quiet and got1 == {"v": 1} and got2 == {"v": 2})
 
 
 # ============================ D. 与第三方实现互为对端（装了才跑） ============================

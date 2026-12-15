@@ -47,6 +47,7 @@ TASK_NAME = "WuwaTappoAutoChest"
 LAYERS_KEY = r"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers"
 COMPAT_FLAG = "RUNASINVOKER"
 LOG_FILE = HERE / "tappo_autochest.log"
+LOG_BACKUP_FILE = HERE / "tappo_autochest.1.log"     # 守护轮转出的旧卷（单代备份），stats/status 连着它一起读
 STATE_FILE = HERE / "tappo_watch_state.json"
 NO_WINDOW = subprocess.CREATE_NO_WINDOW
 
@@ -213,12 +214,60 @@ def chest_schedule():
             for side, t in saved.items() if isinstance(t, (int, float)) and t > 0}
 
 
-def read_log_lines():
-    try:
-        with open(LOG_FILE, encoding="utf-8", errors="replace") as f:
-            return f.read().splitlines()
-    except OSError:
+def iter_log_lines():
+    """按时间序（旧备份 → 当前日志）逐行产出守护日志：流式读，不整卷进内存；
+    守护按体积轮转主日志（tappo_autochest.1.log），只读主卷会把轮转前的历史丢掉。
+    哪一卷读不了（正被轮转/占用）就跳过那一卷"""
+    for vol in (LOG_BACKUP_FILE, LOG_FILE):
+        try:
+            with open(vol, encoding="utf-8", errors="replace") as f:
+                yield from f
+        except OSError:
+            continue
+
+
+def tail_lines(path, n, chunk=65536, offset_out=None):
+    """二进制安全地从文件末尾取最后 n 行 → 解码后的行列表（不含换行）。
+    "rb" 打开、块不够就倍增：n 再大也不受单块 64 KiB 限制；UTF-8 多字节字符
+    永远不会从中间被切断；从中间起读时开头那半行丢掉。n <= 0 返回空。
+    文件不存在 / 读不了（正被轮转占用）→ 安静返回空，别让 status/log 崩掉。
+    offset_out 是 dict：读时的文件末尾偏移会记进 offset_out["eof"]，
+    log -f 拿它把【同一个句柄视角】的续读定位到尾部打印结束的地方——打印期间
+    追加的行一条不漏"""
+    if n <= 0:
         return []
+    lines = []                    # 从后往前收
+    head = b""
+    try:
+        with open(path, "rb") as f:
+            pos = f.seek(0, os.SEEK_END)
+            if offset_out is not None:
+                offset_out["eof"] = pos      # 尾部读到的末尾：续读从这里接着来
+            while pos > 0 and len(lines) <= n:
+                step = min(chunk, pos)
+                pos -= step
+                f.seek(pos)
+                head = f.read(step) + head
+                parts = head.split(b"\n")
+                head = parts[0]   # 最前面那段可能又是半行，并进更早的块再切
+                for line in reversed(parts[1:]):
+                    lines.append(line)
+                    if len(lines) > n:
+                        break
+                chunk *= 2        # 上一轮没凑够 n 行：块大小翻倍再往前读
+            if pos == 0 and len(lines) <= n:
+                lines.append(head)  # 走到文件头了：head 就是完整的第一行
+    except OSError:
+        return []                 # 没有日志文件 / 正被轮转：当没有最近日志
+    lines.reverse()
+    if lines and lines[-1] == b"":
+        lines.pop()               # 末尾换行切出的一个空尾巴（与 splitlines 口径一致，不弹掉真空行）
+    out = []
+    for l in lines[-n:]:
+        if l.endswith(b"\r"):        # CRLF 日志：行尾的 \r 一并剥掉，别混进内容
+            l = l[:-1]
+        out.append(l.decode("utf-8", errors="replace"))
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -400,7 +449,7 @@ def cmd_status(args, quiet_steps=False):
         info("  宝箱节奏   " + " | ".join(
             f"{'左' if side == 'left' else '右'}箱 {fmt_time(t)} 起盯" if t > now
             else f"{'左' if side == 'left' else '右'}箱 已到盯箱时间" for side, t in schedule.items()))
-    tail = [l for l in read_log_lines()[-3:]]
+    tail = tail_lines(LOG_FILE, 3)
     if tail:
         info("  最近日志   " + "\n             ".join(tail))
 
@@ -416,26 +465,34 @@ def cmd_status(args, quiet_steps=False):
 
 
 def cmd_log(args):
+    if args.n < 1:
+        fail("-n 要是正整数（行数）。")
     if not LOG_FILE.exists():
         info("还没有日志文件（守护启动后才会生成）。")
         return 0
-    with open(LOG_FILE, encoding="utf-8", errors="replace") as f:
-        size = f.seek(0, os.SEEK_END)
-        f.seek(max(0, size - 65536))
-        for line in f.read().splitlines()[-args.n:]:
-            info(line)
-        if not args.follow:
-            return 0
-        info(f"----- 以上是最后 {args.n} 行，以下为实时输出（Ctrl+C 退出）-----")
-        try:
+    tail_info = {}
+    for line in tail_lines(LOG_FILE, args.n, offset_out=tail_info):
+        info(line)
+    if not args.follow:
+        return 0
+    info(f"----- 以上是最后 {args.n} 行，以下为实时输出（Ctrl+C 退出）-----")
+    try:
+        with open(LOG_FILE, encoding="utf-8", errors="replace") as f:
+            # 从尾部打印【读到的那个末尾】继续，而不是重新跳到当前 EOF：
+            # 打印尾部期间守护新追加的行正好落在两者之间，重新跳尾会整段漏掉
+            start_at = tail_info.get("eof", 0)
+            if f.seek(0, os.SEEK_END) < start_at:
+                start_at = 0            # 两次打开之间日志轮转了（新卷比旧偏移小）：从新卷开头读，
+                                         # 不然按旧偏移定位会把新卷整段漏掉
+            f.seek(start_at)
             while True:
                 line = f.readline()
                 if line:
                     print(line, end="", flush=True)
                 else:
                     time.sleep(0.5)
-        except KeyboardInterrupt:
-            info("\n已退出。")
+    except KeyboardInterrupt:
+        info("\n已退出。")
     return 0
 
 
@@ -445,8 +502,10 @@ COOLDOWN = 1800     # 与守护的 CHEST_COOLDOWN_SEC 一致
 
 
 def cmd_stats(args):
+    if args.days < 1:
+        fail("天数要是正整数。")
     opens, shorts = defaultdict(list), defaultdict(int)     # 每天：[(时刻, 侧)] / 字元不足次数
-    for line in read_log_lines():
+    for line in iter_log_lines():                           # 流式读多卷：轮转出的旧卷也在内
         m = OPEN_RE.match(line)
         if m:
             ts = datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S")
@@ -552,6 +611,9 @@ def cmd_report(args):
     registry = rewards.load_registry()
     if not args.no_download:
         _cache_images(images, registry, args.direct)
+        # 取图可能花了几分钟：期间守护可能又开箱更新了物品表，重新读一份再生成，
+        # 别拿下载前的旧表把新战报盖回去
+        registry = rewards.load_registry()
     path, data = report.generate(registry=registry)
     ok(f"战报已生成：{path}")
     if data["has_data"]:
@@ -712,7 +774,8 @@ def cmd_community(args):
         except community.CommunityError as e:
             fail(str(e))
         try:
-            Path(args.save_image).write_text(image, encoding="utf-8", newline="\n")
+            with Path(args.save_image).open("w", encoding="utf-8", newline="\n") as f:
+                f.write(image)           # Path.write_text(newline=) 要 3.10：3.8/3.9 用 open
         except OSError as e:
             fail(f"图片写不进去：{e}")
         ok(f"图片已存到 {args.save_image}")
@@ -735,7 +798,12 @@ def cmd_update(args):
     if not args.yes:
         info("Tappo 官方更新卡住时用这个：会关闭 WuwaTappo 和守护约一分钟，用管理员权限把已经")
         info("下载好的更新包装完，再把两者重启。过程中会弹一次 UAC，请点「是」。")
-        if input("继续？[Y/n] ").strip().lower() not in ("", "y", "yes"):
+        try:
+            answer = input("继续？[Y/n] ").strip().lower()
+        except (EOFError, KeyboardInterrupt):        # 管道 EOF / Ctrl+C：按取消处理，返回非零
+            info("\n已取消。")
+            return 1
+        if answer not in ("", "y", "yes"):
             info("已取消。")
             return 1
     return run_ps("apply_update.ps1", "-TaskName", TASK_NAME)

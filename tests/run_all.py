@@ -13,6 +13,7 @@
   test_scripts.py          脚本与命令行的沙箱测试：会真的注册再删除一个临时任务、写再删一个临时
                            注册表键，约 4 分钟；不碰真实的开机自启任务和兼容性标志
 """
+import os
 import subprocess
 import sys
 import time
@@ -25,7 +26,9 @@ failed = []
 for name in FILES:
     print(f"\n{'=' * 24} {name} {'=' * 24}")
     t0 = time.time()
-    rc = subprocess.call([sys.executable, "-u", str(HERE / name)])
+    # 子进程强制 UTF-8 输出：默认 GBK 管道里打印「・」(U+30FB) 之类的字符会把测试崩掉
+    env = dict(os.environ, PYTHONIOENCODING="utf-8")
+    rc = subprocess.call([sys.executable, "-u", str(HERE / name)], env=env)
     print(f"----- {name}: {'通过' if rc == 0 else '失败'}（{time.time() - t0:.0f} 秒）")
     if rc:
         failed.append(name)

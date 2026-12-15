@@ -12,9 +12,16 @@ import time
 from datetime import date, datetime
 from pathlib import Path
 
+for _stream in (sys.stdout, sys.stderr):   # 默认 GBK 控制台/管道打不出「・」(U+30FB) 会崩，统一按 UTF-8 容错输出
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import report
 import rewards
+import tappo as cli
 
 ROOT = Path(__file__).resolve().parent.parent
 _tmp = Path(tempfile.mkdtemp(prefix="tappo_report_test_"))
@@ -176,6 +183,57 @@ check("R8 只看到弹窗时先按图片记成临时条目；之后拿到接口�
 text, err, rec = rewards.record_opening(None, "right", popup=EMOTE_POPUP, ts=1700000300,
                                         history_path=HIST, registry_path=REG, dictionary=d)
 check("R8b 之后只有弹窗、没有接口字段：靠对照表认出是同一件物品", rec["item"] == "emote:emote_1102_happy")
+
+# ---- R8c 接口字段优先：弹窗的稀有度和接口冲突时，以接口为准 ----
+regc = _tmp / "conflict.json"
+regc.write_text(json.dumps({"v": 1, "items": {}, "alias": {}}), encoding="utf-8")
+CONFLICT_POPUP = {"src": "https://cdn.example/accessory_atlas/z.png?v=9", "rarity": "epic",
+                  "type": "emote", "label": "新配件！", "isNew": True}
+rewards.record_opening(None, "left",
+                       api={"asset_name": "accessory_77", "asset_type": "accessory", "rarity_type": "common"},
+                       popup=CONFLICT_POPUP, ts=1700000700, history_path=HIST, registry_path=regc)
+entry_c = rewards.load_registry(regc)["items"]["accessory:accessory_77"]
+check("R8c 接口字段优先：新物品同时有接口和弹窗时，先落接口的稀有度和【类型】，弹窗只补空缺"
+      "（串箱的旧弹窗带错稀有度/类型时盖不过接口——旧断言没查 type，实得 emote 也过得了）",
+      entry_c["rarity"] == "common" and entry_c["type"] == "accessory"
+      and entry_c["image"] == CONFLICT_POPUP["src"])
+
+# ---- R8d 别名冲突不重绑：图片已指向另一件【正式】物品时，接口说它是别的也不改绑 ----
+regd = _tmp / "aliaswar.json"
+regd.write_text(json.dumps({"v": 1, "alias": {"accessory_atlas/z.png": "accessory:known_old"},
+                            "items": {"accessory:known_old": {"type": "accessory", "rarity": "rare",
+                                                              "first": 1.0}}}), encoding="utf-8")
+rewards.record_opening(None, "left",
+                       api={"asset_name": "accessory_88", "asset_type": "accessory", "rarity_type": "common"},
+                       popup=CONFLICT_POPUP, ts=1700000800, history_path=HIST, registry_path=regd)
+regd_data = rewards.load_registry(regd)
+entry_88 = regd_data["items"]["accessory:accessory_88"]
+check("R8d 图片别名已指向另一件正式物品：冲突不重绑（多半是串了箱的旧弹窗），"
+      "这一箱按接口的键记账，且旧弹窗的任何字段都被彻底隔离——图片没挂错、类型按接口的、"
+      "弹窗的 epic 稀有度也没抄进来",
+      regd_data["alias"]["accessory_atlas/z.png"] == "accessory:known_old"
+      and "accessory:accessory_88" in regd_data["items"]
+      and "accessory:known_old" in regd_data["items"]
+      and entry_88.get("image") is None and entry_88["type"] == "accessory"
+      and entry_88.get("rarity") == "common")
+
+# ---- R8e 物品表无变化不重写（dirty 标志） ----
+REGE = _tmp / "fresh_items.json"
+saved_save = rewards.save_registry
+writes = []
+rewards.save_registry = lambda reg, path=None: (writes.append(path), saved_save(reg, path))[1]
+try:
+    text, err, rec = rewards.record_opening(None, "left", api=API, popup=POPUP, ts=1700000900,
+                                            history_path=HIST, registry_path=REGE, dictionary=d)
+    first_writes = len(writes)
+    text, err, rec = rewards.record_opening(None, "left", api=API, popup=POPUP, ts=1700000950,
+                                            history_path=HIST, registry_path=REGE, dictionary=d)
+    second_writes = len(writes) - first_writes
+finally:
+    rewards.save_registry = saved_save
+check("R8e 物品表有新增/补全才重写：新物品的第一次落盘写一次；同一样东西再开一箱"
+      "（名称/图片/稀有度都齐了）不再碰 tappo_items.json（稳定期 95% 的开箱都是这种）",
+      first_writes == 1 and second_writes == 0 and err is None)
 text, err, rec = rewards.record_opening(None, "left", ts=1700000400, history_path=HIST, registry_path=REG)
 check("R9 接口和弹窗都没拿到：照样记下这一箱（内容为空），不出错",
       err is None and rec == {"ts": 1700000400.0, "side": "left", "item": None, "new": None} and text == "未识别")
@@ -190,7 +248,8 @@ check("R10b 物品表存不上：只返回出错说明（提到登记表）；�
 lines = rewards.load_history(HIST)
 check("R11 读回历史：按时间先后；坏行、不认识的行跳过",
       [r["ts"] for r in lines] == [1700000000.0, 1700000100.0, 1700000200.0, 1700000300.0,
-                                   1700000400.0, 1700000600.0]
+                                   1700000400.0, 1700000600.0, 1700000700.0, 1700000800.0,
+                                   1700000900.0, 1700000950.0]
       and lines[0]["item"] == "accessory:accessory_1000")
 BAD = _tmp / "bad.jsonl"
 BAD.write_text('not json\n\n{"ts":3,"side":"up"}\n{"ts":1,"side":"left"}\n{"ts":2,"side":"right","item":"x"}\n',
@@ -364,6 +423,13 @@ net.ev = [{"method": "Network.requestWillBeSent", "params": {"requestId": "b1", 
 check("G2b base64 编码的背包正文也能解回来；没开 Network 域时 poll 不做事",
       cap.poll() is None and cap.bag == bag_items and rewards.OpenCapture(NoNet()).bag is None)
 
+BAG_ERR = json.dumps({"code": 10002, "message": "token expired", "data": []})
+check("G2c 背包接口报错（code 不是成功码，data 常是空列表）→ 当作没拿到："
+      "绝不让错误响应的空列表把有效背包快照覆盖掉（成功码白名单与开箱接口一致）",
+      rewards.parse_bag_response(BAG_ERR) is None
+      and rewards.parse_bag_response(json.dumps({"code": 0, "data": []})) == []
+      and rewards.parse_bag_response(json.dumps({"code": "success", "data": []})) == [])
+
 BAGF = _tmp / "bag.json"
 rewards.save_bag(bag_items, 1700000000.5, BAGF)
 raw = BAGF.read_text(encoding="utf-8")
@@ -460,9 +526,11 @@ evil_reg = {"v": 1, "items": {'hat:<b>&"x': {"name": '<script>alert("x")</script
                                               "rarity": "rare", "image": 'https://x/a.png?"onerror="alert(1)'}},
             "alias": {}}
 page = report.render(report.build(evil_hist, evil_reg, {}, now=NOW))
-check("P2 网页里的动态内容全部转义：名称和图片地址里的引号、尖括号都变成实体，原始的物品键不出现在页面里",
+check("P2 网页里的动态内容全部转义：名称转成实体、原始的物品键不出现在页面里；"
+      "图片地址还过官方白名单——不是官方图片服务器上的位图地址整个 <img> 都不输出"
+      "（比只转义更严：注入串根本进不了 src 属性）",
       "<script>alert" not in page and "&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;" in page
-      and 'hat:<b>&"x' not in page and "a.png?&quot;onerror=&quot;alert(1)" in page
+      and 'hat:<b>&"x' not in page and "a.png?" not in page and "onerror=" not in page
       and "<title>Tappo 开箱战报 2026-12-07</title>" in page and "<!DOCTYPE html>" in page)
 page = report.render(report.build([], {}, {}, now=NOW))
 check("P2b 一点数据都没有：出一张说明情况的页面，不报错", "还没有开箱记录" in page and "<table" not in page)
@@ -530,8 +598,8 @@ check("P3 从日志里数每天的开箱：只认「开箱成功[侧]」行、�
       and report.log_counts(want, _tmp / "none.log") == {})
 TAIL = _tmp / "tail.log"
 line = "[2026-12-05 00:00:00] 开箱成功[left] 字元 1→0\n"
-TAIL.write_text(line * 6, encoding="utf-8")
-size = len(line.encode("utf-8"))
+TAIL.write_text(line * 6, encoding="utf-8")       # 文本模式：Windows 上写成 CRLF（守护的真实日志也是）
+size = len((line + "\r").encode("utf-8"))          # 磁盘上一行的实际长度（含 \r\n）
 saved = report.LOG_READ_LIMIT
 try:
     report.LOG_READ_LIMIT = 3 * size + 5          # 只读末尾 3 行多一点：落点在第 3 行中间
@@ -540,8 +608,74 @@ try:
     got2 = report.log_counts([date(2026, 12, 5)], TAIL)
 finally:
     report.LOG_READ_LIMIT = saved
-check("P3b 日志太大时只读末尾：落点所在的半行丢掉，后面的行照常数",
-      got[date(2026, 12, 5)]["left"] == 3 and got2[date(2026, 12, 5)]["left"] == 2)
+check("P3b 日志太大时只读末尾：落点在行中间时半行丢掉；正好落在行首时那一整行不丢（旧代码会误丢）",
+      got[date(2026, 12, 5)]["left"] == 3 and got2[date(2026, 12, 5)]["left"] == 3)
+
+# ---- P3c 轮转后多卷一起读：旧备份 + 当前日志，历史箱数一条不丢 ----
+VOL = _tmp / "vol.log"
+VOL.write_text(
+    "[2026-11-20 01:00:00] 开箱成功[left] 字元 1→0\n"
+    "[2026-11-20 01:30:00] 开箱成功[right] 字元 1→0\n", encoding="utf-8")
+VOL1 = _tmp / "vol.1.log"
+VOL1.write_text("[2026-11-10 01:00:00] 开箱成功[left] 字元 1→0\n", encoding="utf-8")
+want_v = [date(2026, 11, 20), date(2026, 11, 10)]
+got_v = report.log_counts(want_v, VOL)
+check("P3c 守护轮转出的旧卷（<名>.1.log）和当前日志按时间序一起读：两卷的日子都数得到",
+      got_v == {date(2026, 11, 20): {"left": 1, "right": 1}, date(2026, 11, 10): {"left": 1, "right": 0}}
+      and report.log_volumes(VOL) == [VOL1, VOL] and report.log_volumes(_tmp / "none.log") == [])
+
+# ---- P4d 原子写用唯一临时文件：写完不留任何 .tmp，两次生成的临时路径必不同 ----
+gen2 = _tmp / "gen2.html"
+_tmp_names = []
+_saved_replace = rewards.os.replace
+rewards.os.replace = lambda a, b: (_tmp_names.append(Path(a).name), _saved_replace(a, b))[1]
+try:
+    report.generate(gen2, now=NOW, history=hist, registry=registry, log_file=_tmp / "none.log")
+    report.generate(gen2, now=NOW, history=hist, registry=registry, log_file=_tmp / "none.log")
+finally:
+    rewards.os.replace = _saved_replace
+check("P4d generate 原子写：写完不留任何 .tmp 残骸；两次生成各用各的临时文件"
+      "（pid+随机后缀，路径必不同——并发/中断都不留半个文件）",
+      gen2.is_file() and not list(_tmp.glob("gen2.html*.tmp")) and not list(_tmp.glob("*.tmp"))
+      and len(_tmp_names) == 2 and len(set(_tmp_names)) == 2
+      and all(n.startswith("gen2.html.") and n.endswith(".tmp") for n in _tmp_names))
+
+# ---- P5 tappo.tail_lines：二进制安全倒读 ----
+TL = _tmp / "tl.log"
+# 多字节汉字跨块边界 + 行数超过一块（chunk 默认 64KiB，这里传小块验证倍增）
+rows = [f"[2026-12-0{1 + i % 9} 00:00:0{i % 10}] 第{i}行・汉字内容-padding-padding-padding\n" for i in range(50)]
+TL.write_text("".join(rows), encoding="utf-8")
+all_lines = [r.rstrip("\n") for r in rows]
+last7 = cli.tail_lines(TL, 7, chunk=128)
+first1 = cli.tail_lines(TL, 1, chunk=128)
+check("P5 tail_lines：从文件末尾倒读最后 n 行，内容一字不差（UTF-8 多字节不因块边界截断，"
+      "块不够会倍增大 n 不受单块限制），n=1 只回最后一行；n<=0 与【文件不存在】都安全返回空"
+      "（无日志时 status 不崩）",
+      last7 == all_lines[-7:] and first1 == [all_lines[-1]]
+      and cli.tail_lines(TL, 0) == [] and cli.tail_lines(TL, -3) == []
+      and cli.tail_lines(_tmp / "missing.log", 3) == [])
+
+# ---- P5c tail_lines 的 eof 偏移：log -f 从尾部打印结束的地方继续，不漏打印期间追加的行 ----
+info_off = {}
+cli.tail_lines(TL, 3, offset_out=info_off)
+followed = []
+with open(TL, encoding="utf-8", errors="replace") as f:
+    f.seek(info_off.get("eof", 0))          # cmd_log -f 的续读就是这么接的
+    TL.write_text("".join(rows) + "[2026-12-09 00:00:09] 打印期间追加的一行\n", encoding="utf-8")
+    for _ in range(3):
+        line = f.readline()
+        if line:
+            followed.append(line.rstrip("\r\n"))
+        else:
+            break
+check("P5c offset_out 记下尾部读取时的 EOF：log -f 用同一视角续读，"
+      "打印尾部期间追加的行一条不漏", followed == ["[2026-12-09 00:00:09] 打印期间追加的一行"])
+TL2 = _tmp / "tl2.log"
+TL2.write_bytes(("第一行完整保留\r\n" + "第二行・内容\r\n" + "最后一行\r\n").encode("utf-8"))
+check("P5b tail_lines 倒读会走到文件头：第一行完整保留（不是从中间截断的半行）；"
+      "CRLF 日志的 \\r 一并当行尾、不混进内容",
+      cli.tail_lines(TL2, 10, chunk=5) == ["第一行完整保留", "第二行・内容", "最后一行"]
+      and cli.tail_lines(TL2, 2, chunk=5) == ["第二行・内容", "最后一行"])
 
 # ============================ P. 生成文件 ============================
 out = _tmp / "sub" / "r.html"
