@@ -40,11 +40,22 @@ const clone = (x) => JSON.parse(JSON.stringify(x));
 function memoryRaw() {
   const docs = new Map();
   const state = { docs };
+  const sorted = () => [...docs.values()].sort((a, b) => (a._id < b._id ? -1 : a._id > b._id ? 1 : 0));
   state.raw = {
     get: async (id) => docs.get(String(id)) || null,
     put: async (doc) => { docs.set(String(doc._id), clone(doc)); },
+    // 原子条件写：比较和写入之间没有 await——同一个事件循环里完成，并发提交插不进
+    // 窗口（和 PostgreSQL 的 tappo_upsert_latest 同一语义）
+    putIfNewer: async (doc, isNewerOrEqual) => {
+      const old = docs.get(String(doc._id));
+      if (old && !isNewerOrEqual(doc, old)) return false;   // 已有更新的一份：不覆盖
+      docs.set(String(doc._id), clone(doc));
+      return true;
+    },
     remove: async (id) => (docs.delete(String(id)) ? 1 : 0),
-    list: async (skip, limit) => [...docs.values()].slice(skip, skip + limit).map(clone),
+    list: async (skip, limit) => sorted().slice(skip, skip + limit).map(clone),
+    listAfter: async (after, limit) =>
+      sorted().filter((d) => d._id > String(after)).slice(0, limit).map(clone),
   };
   return state;
 }
@@ -56,7 +67,8 @@ function fakeDb() {
   const run = (q) => {
     state.queries.push(q);
     if (state.fail) return { data: null, error: state.fail, count: null, status: 400, statusText: '' };
-    const hit = (row) => q.eq.every(([k, v]) => row[k] === v);
+    const hit = (row) => q.eq.every(([k, v]) => row[k] === v)
+      && q.gt.every(([k, v]) => row[k] > v);
     let data = null;
     if (q.method === 'GET') {
       let found = [...state.rows.values()].filter(hit);
@@ -70,23 +82,39 @@ function fakeDb() {
     } else if (q.method === 'POST') {
       if (!q.options || q.options.onConflict !== 'contributor') throw new Error('测试里的假数据库只认"按 contributor 覆盖写"');
       state.rows.set(q.row.contributor, clone(q.row));
+    } else if (q.method === 'RPC') {
+      if (q.fn !== 'tappo_upsert_latest') throw new Error('测试里的假数据库不认识这个函数: ' + q.fn);
+      // 和 schema.sql 里的 PL/pgSQL 同一语义：锁行 → 比较 → UPSERT → 返回有没有采用
+      const { p_contributor: id, p_received: received, p_data: data_ } = q.params;
+      const old = state.rows.get(id);
+      const adopt = !old || data_.generated > old.data.generated
+        || (data_.generated === old.data.generated && data_.recorded >= old.data.recorded);
+      if (adopt) state.rows.set(id, { contributor: id, received, data: clone(data_) });
+      data = adopt;
     }
     return { data, error: null, count: null, status: 200, statusText: '' };
   };
   const wrap = (q) => {
     const next = (patch) => wrap(Object.assign({}, q, patch));
+    if (q.method === 'RPC') {
+      return { then: (resolve, reject) => Promise.resolve().then(() => run(q)).then(resolve, reject) };
+    }
     return {
       select: (columns) => next({ method: q.method || 'GET', columns: columns.split(',').map((c) => c.trim()) }),
       upsert: (row, options) => next({ method: 'POST', row, options }),
       delete: () => next({ method: 'DELETE' }),
       eq: (column, value) => next({ eq: q.eq.concat([[column, value]]) }),
+      gt: (column, value) => next({ gt: q.gt.concat([[column, value]]) }),
       order: (column) => next({ order: column }),
       range: (from, to) => next({ range: [from, to] }),
       maybeSingle: () => next({ single: 'maybe' }),
       then: (resolve, reject) => Promise.resolve().then(() => run(q)).then(resolve, reject),
     };
   };
-  state.db = { from: (table) => { state.table = table; return wrap({ table, method: null, eq: [], columns: ['*'] }); } };
+  state.db = {
+    from: (table) => { state.table = table; return wrap({ table, method: null, eq: [], gt: [], columns: ['*'] }); },
+    rpc: (fn, params) => wrap({ method: 'RPC', fn, params, eq: [], gt: [], columns: ['*'] }),
+  };
   return state;
 }
 
@@ -482,7 +510,8 @@ const parsed = (r) => JSON.parse(r.body);
     const s = fresh();
     let reads = 0;
     const counting = { get: (id) => s.get(id), put: (d) => s.put(d), remove: (id) => s.remove(id),
-      list: async (skip, limit) => { reads++; return s.list(skip, limit); } };
+      list: (skip, limit) => s.list(skip, limit),
+      listAfter: async (after, limit) => { reads++; return s.listAfter(after, limit); } };
     const draw = app.badgeKeeper(600000);
     const t0 = Date.UTC(2026, 11, 8, 4);
     await post(s, make(A, '2026-12-07', { rare: 1 }));
@@ -576,13 +605,215 @@ const parsed = (r) => JSON.parse(r.body);
     assert.strictEqual(body.merged.contributors, 2);
     assert.strictEqual(body.merged.total, 13);
     assert.deepStrictEqual(body.merged, rules.sumExports(rules.pickLatest([await s.get(A), await s.get(B)])));
-    // 人多到要翻页：一行一行都读到，一个不少，一个不重
+    // 人多到要翻页：一行一行都读到，一个不少，一个不重（游标分页：contributor > 上一页末尾，
+    // 不再用无界 OFFSET——并发删除时 OFFSET 会漏行，游标不会）
     for (let i = 0; i < 450; i++) await s.put(stored(i.toString(16).padStart(16, '0'), '2026-12-07', { common: 1 }));
     const pages = parsed(await get(s)).merged;
     assert.strictEqual(pages.contributors, 452);
     assert.strictEqual(pages.total, 13 + 450);
-    assert.strictEqual(f.queries[f.queries.length - 2].range[0], 200);      // 倒数第二次查询是第二页
-    assert.strictEqual(f.queries[f.queries.length - 1].range[0], 400);
+    const pageQueries = f.queries.filter((q) => q.method === 'GET' && q.gt.length).slice(-3);   // 最后一次汇总的 3 页
+    assert.strictEqual(f.queries.filter((q) => q.method === 'GET' && q.gt.length).length >= 3, true);
+    assert.ok(pageQueries.every((q) => q.range[0] === 0));                    // 每页都从头取 limit 条
+    assert.deepStrictEqual(pageQueries.map((q) => q.gt[0][1]),                // 游标接着上一页末尾
+      ['', '00000000000000c7', '000000000000018f']);
+  });
+
+  // ============================ T. 第 3 批：并发写 / 缓存失效 / 404 / single-flight ============================
+  await check('T1 并发提交的 TOCTOU：读-比-写的窗口里旧份晚到也不再覆盖新份（原子条件写）。'
+    + '旧 1、并发 5 与 4：无论到达顺序，库里最终留 5；新份拿 stored=true、旧份拿 stored=false', async () => {
+    const old1 = make(A, '2026-12-07', { common: 1 });   // 同日更少箱数 = 更旧（日期早于 FIRST_DAY 的过不了校验）
+    const big5 = make(A, '2026-12-07', { common: 5 });
+    const back4 = make(A, '2026-12-07', { common: 4 });
+    // 顺序一：新份先到，旧份后到 → 旧份 stored=false
+    const s1 = fresh();
+    await post(s1, big5);
+    const late = parsed(await post(s1, old1));
+    assert.strictEqual(late.stored, false);
+    assert.strictEqual((await s1.get(A)).recorded, 5);
+    // 顺序二：并发（Promise.all）按到达顺序 old1 → big5 → back4：
+    // old1 首写采用、big5 覆盖采用、back4 更旧拒绝——stored 逐一可判定（原子条件写下
+    // 结果与到达顺序一一对应，不存在「后写的无条件覆盖」）
+    const s2 = fresh();
+    const outs = await Promise.all([post(s2, old1), post(s2, big5), post(s2, back4)]);
+    const flags = outs.map((r) => JSON.parse(r.body).stored);
+    assert.deepStrictEqual(flags, [true, true, false]);
+    const kept = await s2.get(A);
+    assert.strictEqual(kept.recorded, 5);                       // big5 胜出（同日箱数多）
+    assert.strictEqual(parsed(await get(s2)).merged.total, 5);
+    // 顺序三：同一位新贡献者的两份并发【首写】（都从空表出发，两个到达顺序都试）——
+    // 条件 UPSERT 的语义：无论谁先落盘，最终留新份
+    const s3 = fresh();
+    await Promise.all([post(s3, back4), post(s3, big5)]);
+    assert.strictEqual((await s3.get(A)).recorded, 5);
+    const s4 = fresh();
+    await Promise.all([post(s4, big5), post(s4, back4)]);       // 反向首写顺序
+    assert.strictEqual((await s4.get(A)).recorded, 5);
+  });
+  await check('T1b 同分允许改 UID 记号：同一天同样箱数再提交（带记号）→ stored=true 且记号更新', async () => {
+    const s = fresh();
+    await post(s, withHint(make(A, '2026-12-07', { rare: 2 }), '11111'));
+    const again = parsed(await post(s, withHint(make(A, '2026-12-07', { rare: 2 }), '22222')));
+    assert.strictEqual(again.stored, true);
+    assert.strictEqual((await s.get(A)).uid_hint, '22222');
+  });
+  await check('T2 写入成功后立即失效 badgeOf 缓存：POST stored=true 之后马上看图是新数字；'
+    + 'stored=false 的旧份与被拒（400）的提交都【不动缓存】——用读表计数证明', async () => {
+    const s = fresh();
+    let reads = 0;
+    const counting = { get: (id) => s.get(id), put: (d) => s.put(d), putIfNewer: (d, f) => s.putIfNewer(d, f),
+      remove: (id) => s.remove(id), list: (skip, limit) => s.list(skip, limit),
+      listAfter: async (after, limit) => { reads++; return s.listAfter(after, limit); } };
+    const t0 = Date.UTC(2026, 11, 8, 4);
+    await app.handle({ httpMethod: 'POST', body: JSON.stringify(make(A, '2026-12-08', { rare: 2 })) },
+      counting, t0);
+    const first = await app.handle({ httpMethod: 'GET', path: '/tappo-odds/badge.svg' }, counting, t0 + 1);
+    assert.ok(first.body.includes('1 位贡献者'));
+    // stored=false 的旧份：不失效缓存
+    const stale = parsed(await app.handle({ httpMethod: 'POST',
+      body: JSON.stringify(make(A, '2026-12-07', { rare: 1 })) }, counting, t0 + 2000));
+    assert.strictEqual(stale.stored, false);
+    // 400 被拒的提交：不失效缓存
+    const rejected = await app.handle({ httpMethod: 'POST', body: JSON.stringify({ junk: 1 }) },
+      counting, t0 + 3000);
+    assert.strictEqual(rejected.statusCode, 400);
+    let before = reads;                     // 提交自身算汇总也会读表：只量【看图】那次有没有重读
+    const still = await app.handle({ httpMethod: 'GET', path: '/badge.svg' }, counting, t0 + 4000);
+    assert.ok(still.body.includes('1 位贡献者'));
+    assert.strictEqual(reads, before, '缓存没被清：不动缓存的提交之后看图不重读表');
+    // stored=true：失效 → 重读出新数字
+    await app.handle({ httpMethod: 'POST', body: JSON.stringify(make(B, '2026-12-08', { rare: 2 })) },
+      counting, t0 + 5000);
+    before = reads;
+    const fresh2 = await app.handle({ httpMethod: 'GET', path: '/badge.svg' }, counting, t0 + 6000);
+    assert.ok(fresh2.body.includes('2 位贡献者'), '写后立即出新图（不用等 TTL）');
+    assert.strictEqual(reads, before + 1, '写成功后缓存已失效：看图重读了一次表');
+  });
+  await check('T2b DELETE 删掉数据后图片缓存同样立即失效', async () => {
+    const s = fresh();
+    await post(s, make(A, '2026-12-07', { rare: 1 }));
+    await post(s, make(B, '2026-12-07', { rare: 2 }));
+    const t0 = Date.UTC(2026, 11, 8, 4);
+    await app.handle({ httpMethod: 'GET', path: '/badge.svg' }, s, t0);
+    process.env.ADMIN_KEY = 's3cret';
+    try {
+      await app.handle({ httpMethod: 'DELETE', queryStringParameters: { contributor: B },
+        headers: { 'X-Admin-Key': 's3cret' } }, s, t0 + 1000);
+      const after = await app.handle({ httpMethod: 'GET', path: '/badge.svg' }, s, t0 + 2000);
+      assert.ok(after.body.includes('1 位贡献者'), '删除后立即回到 1 位');
+    } finally {
+      delete process.env.ADMIN_KEY;
+    }
+  });
+  await check('T3 严格路由 404：白名单之外的子路径回标准 404（不再落回 GET 触发全表扫描回 200）', async () => {
+    const s = fresh();
+    await post(s, make(A, '2026-12-07', { rare: 1 }));
+    for (const [event, ctx] of [
+      [{ httpMethod: 'GET', path: '/tappo-odds/favicon.ico' }, undefined],
+      [{ httpMethod: 'GET', path: '/favicon.ico' }, undefined],
+      [{ httpMethod: 'GET', path: '/tappo-odds/api/v2/totals' }, undefined],
+      [{}, v2('GET', '/tappo-odds/favicon.ico')]]) {
+      const r = await app.handle(event, s, NOW, ctx);
+      assert.deepStrictEqual([r.statusCode, parsed(r).ok], [404, false]);
+    }
+    // 白名单内的照常
+    assert.strictEqual((await get(s)).statusCode, 200);
+    assert.strictEqual((await app.handle({ httpMethod: 'GET', path: '/badge.svg' }, s, NOW)).statusCode, 200);
+  });
+  await check('T4 badgeKeeper single-flight：缓存过期的一瞬来了几个并发请求只读一次表', async () => {
+    const s = fresh();
+    await post(s, make(A, '2026-12-07', { rare: 1 }));
+    let reads = 0;
+    const counting = { get: (id) => s.get(id), put: (d) => s.put(d), remove: (id) => s.remove(id),
+      list: (skip, limit) => s.list(skip, limit),
+      listAfter: async (after, limit) => { reads++; return s.listAfter(after, limit); } };
+    const draw = app.badgeKeeper(600000);
+    const t0 = Date.UTC(2026, 11, 8, 4);
+    const outs = await Promise.all([draw(counting, t0), draw(counting, t0), draw(counting, t0)]);
+    assert.strictEqual(reads, 1, '三个并发只读一次表');
+    assert.ok(new Set(outs.map((o) => o.body)).size === 1);
+  });
+  await check('T5 pgStore.putIfNewer 走 rpc（tappo_upsert_latest），比较口径与 rules 一致', async () => {
+    const f = fakeDb();
+    const s = app.pgStore(f.db);
+    const doc = (day, total, hint) => Object.assign({ _id: A, received: '2026-12-08' },
+      make(A, day, { common: total }), hint ? { uid_hint: hint } : {});
+    assert.strictEqual(await s.putIfNewer(doc('2026-12-07', 1), rules.isNewerOrEqual), true);
+    assert.strictEqual(await s.putIfNewer(doc('2026-12-01', 9), rules.isNewerOrEqual), false);   // 更旧：不覆盖
+    assert.strictEqual(await s.putIfNewer(doc('2026-12-07', 1, '99999'), rules.isNewerOrEqual), true); // 同分：改记号
+    const row = f.rows.get(A);
+    assert.strictEqual(row.data.recorded, 1);
+    assert.strictEqual(row.data.uid_hint, '99999');
+    const rpcs = f.queries.filter((q) => q.method === 'RPC');
+    assert.strictEqual(rpcs.length, 3);
+    assert.ok(rpcs.every((q) => q.fn === 'tappo_upsert_latest'));
+    // 假 rpc 只认这一个函数（换别的函数名会 throw）；参数三件齐全且不夹带 _id/received 进 data
+    assert.ok(rpcs.every((q) => Object.keys(q.params).sort().join(',') === 'p_contributor,p_data,p_received'));
+    assert.ok(rpcs.every((q) => !('_id' in q.params.p_data) && !('received' in q.params.p_data)));
+  });
+
+  await check('T6 在途读期间 invalidate（同一个缓存实例，经 app.handle 走全局 badgeOf）：'
+    + '看图请求的读表卡在半路，并发 POST stored=true 触发 invalidate——卡住的请求不抛 500，'
+    + '放行后下一次看图必重读出新数字（在途旧读不回填缓存）。撤掉 gen 保护或改回读 kept.body 本测试必失败', async () => {
+    const s = fresh();
+    await post(s, make(A, '2026-12-08', { rare: 1 }));
+    let openGate;
+    const gate = new Promise((r) => { openGate = r; });
+    const gated = { get: (id) => s.get(id), put: (d) => s.put(d), putIfNewer: (d, f) => s.putIfNewer(d, f),
+      remove: (id) => s.remove(id), list: (skip, limit) => s.list(skip, limit),
+      // 先把【此刻的旧表】读进手里、再挂到门闩上：放行时它交出的是写前的旧数据
+      // （正是「在途读」的真实形态：数据已到手、缓存还没回填）
+      listAfter: async (after, limit) => {
+        const out = await s.listAfter(after, limit);
+        if (gate) await gate;
+        return out;
+      } };
+    const t0 = Date.UTC(2026, 11, 8, 4);
+    // 看图走 app.handle → 全局 badgeOf（生产用的那一个缓存实例）：开画后它的读表
+    // 立刻拿到旧数据（1 位），然后挂在门闩上等回填
+    const pending = app.handle({ httpMethod: 'GET', path: '/tappo-odds/badge.svg' }, gated, t0);
+    await new Promise((r) => setImmediate(r));           // 等 handle 把旧数据读进手里
+    // 并发写入第 2 位（走真 store）→ handle 里 stored=true → invalidate 作用在同一个缓存上
+    await app.handle({ httpMethod: 'POST', body: JSON.stringify(make(B, '2026-12-08', { rare: 9 })) },
+      s, t0 + 500);
+    openGate();                                          // 放行在途读：它交出旧数据（1 位）
+    const out = await pending;                           // 不崩（200），正文是它自己拿到的局部变量
+    assert.ok(out.statusCode === 200 && out.body.includes('1 位贡献者'));
+    // 在途旧读不得回填缓存：下一次看图（还在 TTL 内也）必须重读出新数字
+    const next = await app.handle({ httpMethod: 'GET', path: '/badge.svg' }, s, t0 + 1000);
+    assert.ok(next.statusCode === 200 && next.body.includes('2 位贡献者'),
+      '下一次看图是新数字（在途旧读没把旧图锁 10 分钟）');
+  });
+  await check('T6b 在途读期间 DELETE 也 invalidate（同一缓存实例）：不崩、不回填', async () => {
+    const s = fresh();
+    await post(s, make(A, '2026-12-08', { rare: 1 }));
+    await post(s, make(B, '2026-12-08', { rare: 2 }));
+    let openGate;
+    const gate = new Promise((r) => { openGate = r; });
+    const gated = { get: (id) => s.get(id), put: (d) => s.put(d), putIfNewer: (d, f) => s.putIfNewer(d, f),
+      remove: (id) => s.remove(id), list: (skip, limit) => s.list(skip, limit),
+      listAfter: async (after, limit) => { if (gate) await gate; return s.listAfter(after, limit); } };
+    const t0 = Date.UTC(2026, 11, 8, 4);
+    const pending = app.handle({ httpMethod: 'GET', path: '/badge.svg' }, gated, t0);
+    await new Promise((r) => setImmediate(r));
+    process.env.ADMIN_KEY = 's3cret';
+    try {
+      await app.handle({ httpMethod: 'DELETE', queryStringParameters: { contributor: B },
+        headers: { 'X-Admin-Key': 's3cret' } }, s, t0 + 500);   // removed>0 → invalidate
+    } finally {
+      delete process.env.ADMIN_KEY;
+    }
+    openGate();
+    const out = await pending;
+    assert.strictEqual(out.statusCode, 200);
+    const next = await app.handle({ httpMethod: 'GET', path: '/badge.svg' }, s, t0 + 1000);
+    assert.ok(next.body.includes('1 位贡献者'), '删除后下一次看图已回到 1 位');
+  });
+  await check('T6c 未知子路径的 OPTIONS 也回 404（不再 204）', async () => {
+    const s = fresh();
+    const r = await app.handle({}, s, NOW, v2('OPTIONS', '/tappo-odds/favicon.ico'));
+    assert.deepStrictEqual([r.statusCode, parsed(r).ok], [404, false]);
+    const ok = await app.handle({}, s, NOW, v2('OPTIONS', '/tappo-odds'));
+    assert.strictEqual(ok.statusCode, 204);              // 根路径的 OPTIONS 照常
   });
 
   const failed = results.filter(([, ok]) => !ok).map(([n]) => n);

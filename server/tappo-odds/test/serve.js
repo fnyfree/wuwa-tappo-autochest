@@ -10,11 +10,20 @@ const app = require('../index');
 
 const port = Number(process.argv[2]) || 0;
 const memory = new Map();
+const sorted = () => [...memory.values()].sort((a, b) => (a._id < b._id ? -1 : a._id > b._id ? 1 : 0));
 const store = app.makeStore({
   get: async (id) => memory.get(String(id)) || null,
   put: async (doc) => { memory.set(String(doc._id), doc); },
+  // 和 test/run.js 的 memoryRaw 同一语义：比较+写入之间没有 await（原子条件写）
+  putIfNewer: async (doc, isNewerOrEqual) => {
+    const old = memory.get(String(doc._id));
+    if (old && !isNewerOrEqual(doc, old)) return false;
+    memory.set(String(doc._id), doc);
+    return true;
+  },
   remove: async (id) => (memory.delete(String(id)) ? 1 : 0),
-  list: async (skip, limit) => [...memory.values()].slice(skip, skip + limit),
+  list: async (skip, limit) => sorted().slice(skip, skip + limit),
+  listAfter: async (after, limit) => sorted().filter((d) => d._id > String(after)).slice(0, limit),
 });
 
 const server = http.createServer(async (req, res) => {

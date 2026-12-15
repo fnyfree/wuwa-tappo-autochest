@@ -99,7 +99,7 @@ if NODE:
     r = subprocess.run([NODE, str(SERVER / "test" / "run.js")], capture_output=True, encoding="utf-8", timeout=120)
     lines = (r.stdout or "").strip().splitlines()
     check("N  服务端本地测试（node test/run.js）全部通过 —— " + (lines[-1] if lines else "(没有输出)"),
-          r.returncode == 0 and "FAIL" not in r.stdout and "/33 通过" in r.stdout)
+          r.returncode == 0 and "FAIL" not in r.stdout and "/43 通过" in r.stdout)
     if r.returncode or "FAIL" in r.stdout:
         print(r.stdout, r.stderr)
 else:
@@ -295,6 +295,87 @@ if NODE:
           and odds.MAX_MEMBERS == 2000 and len(js["members"]) == 2)
 else:
     print("SKIP  P / P2  没装 Node.js：对拍跳过")
+
+# ============================ K. 快照产物的完整性（tools/community_snapshot.py） ============================
+# 导入 tools 前禁写字节码（try/finally 恢复）：裸跑本测试（没有 PYTHONDONTWRITEBYTECODE）时
+# 生成 tools/__pycache__ 会改变目录时间，Z 用例的目录清单校验会失败
+_saved_dwb = sys.dont_write_bytecode
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(ROOT / "tools"))
+try:
+    import community_snapshot as snap_mod
+finally:
+    sys.dont_write_bytecode = _saved_dwb
+
+snap_dir = _tmp / "snapshot"
+MERGED = odds.merge_exports([A1])[0]
+SVG = ('<svg xmlns="http://www.w3.org/2000/svg">community badge · '
+       + f"{MERGED['contributors']} 位贡献者 · {MERGED['total']:,} 箱认出内容"
+       + " · 更新于 2026-12-08 09:20</svg>")          # 图上的头必须和 merged 一致（同源校验）
+MERGED_M = dict(odds.sum_exports(odds.pick_latest([A1, B])), members=[])
+
+
+def run_snap(**kw):
+    kw.setdefault("out_dir", snap_dir)
+    kw.setdefault("merged", MERGED)
+    kw.setdefault("server", "https://example/tappo-odds")
+    kw.setdefault("repo", None)
+    kw.setdefault("image", SVG)
+    kw.setdefault("when", "2026-12-08 09:25")
+    return snap_mod.snapshot(**kw)
+
+
+STAMPED_SVG = SVG.replace("更新于 2026-12-08 09:20", "更新于 2026-12-09 09:24")   # 只有时刻不同的同头图
+check("K1 快照三件产物齐全写出；同源再跑一次（数字、图片、说明页都没变）什么都不写；"
+      "隔天取回的图只多了「更新于」时刻、说明页只多了「取于」时刻 → 剥掉时间戳后一样，仍不重写（不空提交）",
+      run_snap() is True and sorted(p.name for p in snap_dir.iterdir()) == ["README.md", "badge.svg", "totals.json"]
+      and (snap_dir / "badge.svg").read_text(encoding="utf-8") == SVG
+      and json.loads((snap_dir / "totals.json").read_text(encoding="utf-8"))["merged"] == MERGED
+      and run_snap() is False and run_snap(when="2026-12-09 09:25") is False     # 时刻变了也不空提交
+      and run_snap(image=STAMPED_SVG) is False                                     # 图上多了新时刻：一样
+      and (snap_dir / "badge.svg").read_text(encoding="utf-8") == SVG              # 且没被重写（磁盘上还是旧的）
+      )
+(snap_dir / "badge.svg").write_text("<svg>损坏的旧图</svg>", encoding="utf-8")
+check("K2 只比对 totals 会漏掉的坏图：SVG 和这次取回的对不上 → 只重写 SVG（totals.json 不动）",
+      run_snap() is True and (snap_dir / "badge.svg").read_text(encoding="utf-8") == SVG
+      and json.loads((snap_dir / "totals.json").read_text(encoding="utf-8"))["fetched_at"] == "2026-12-08 09:25")
+WRONG_SVG = '<svg xmlns="http://www.w3.org/2000/svg">1 位贡献者 · 999 箱认出内容 · 更新于 2026-12-09 09:24</svg>'
+caught = None
+try:
+    snap_mod.snapshot(snap_dir, MERGED, "https://example/tappo-odds", None, WRONG_SVG, "2026-12-09 09:25")
+except ValueError:
+    caught = True
+check("K2b 错图拦截：取回的 SVG 头和 merged 对不上（两次请求之间数据变了）→ 抛 ValueError，"
+      "一张盘都不写（0 箱 JSON 配 217 箱图的错图进不了仓库）",
+      caught is True and (snap_dir / "badge.svg").read_text(encoding="utf-8") == SVG
+      and json.loads((snap_dir / "totals.json").read_text(encoding="utf-8"))["fetched_at"] == "2026-12-08 09:25")
+(snap_dir / "README.md").unlink()
+check("K3 缺文件修复：README 被删 → 补回（不再只看 totals.json 就跳过缺失文件）",
+      run_snap() is True and (snap_dir / "README.md").is_file()
+      and "社区爆率" in (snap_dir / "README.md").read_text(encoding="utf-8"))
+(snap_dir / "README.md").write_text("内容损坏的说明页：链接还在", encoding="utf-8")
+check("K3b 内容损坏的 README（不是缺失、链接没坏）→ 全文比对发现对不上，重写修复",
+      run_snap() is True and "社区爆率" in (snap_dir / "README.md").read_text(encoding="utf-8"))
+# 跨日修复 README：数字没变、只有 README 坏了 → 修复它，但 fetched_at 沿用磁盘上的旧值（不前移），
+# 图上的「更新于」和 totals.json 都不动
+(snap_dir / "README.md").write_text("又一次损坏", encoding="utf-8")
+check("K3c 跨日修复 README：数字没变只修说明页 → fetched_at 沿用磁盘旧值（2026-12-08），"
+      "repair 用的时刻不前移进 totals.json / badge.svg（不会为修复产生空提交以外的变化）",
+      run_snap(when="2026-12-30 09:25") is True and "社区爆率" in (snap_dir / "README.md").read_text(encoding="utf-8")
+      and json.loads((snap_dir / "totals.json").read_text(encoding="utf-8"))["fetched_at"] == "2026-12-08 09:25"
+      and "2026-12-08 09:20" in (snap_dir / "badge.svg").read_text(encoding="utf-8"))
+check("K4 --repo 变更：说明页里的仓库链接对不上 → 重写说明页带上新链接；旧快照里没写过链接也重写",
+      run_snap(repo="https://github.com/new/repo") is True
+      and "(https://github.com/new/repo)" in (snap_dir / "README.md").read_text(encoding="utf-8")
+      and run_snap(repo="https://github.com/new/repo") is False)
+(snap_dir / "totals.json").unlink()
+SVG_M = ('<svg xmlns="http://www.w3.org/2000/svg">community badge · '
+         + f"{MERGED_M['contributors']} 位贡献者 · {MERGED_M['total']:,} 箱认出内容"
+         + " · 更新于 2026-12-09 09:24</svg>")       # 新数字配同源的新图
+check("K5 totals 缺失或数字变了 → 三件全重写（说明页跟着新数字走）",
+      run_snap(merged=MERGED_M, image=SVG_M) is True
+      and json.loads((snap_dir / "totals.json").read_text(encoding="utf-8"))["merged"] == MERGED_M
+      and run_snap(merged=MERGED_M, image=SVG_M) is False)
 
 one, two = odds.merge_exports([A1]), odds.merge_exports([A1, A2, B])
 BAD_KEYS = "汇总的键和约定不一致（多了或少了）"
@@ -742,8 +823,9 @@ if port:
           and "12889" not in svg.decode("utf-8") and "4 位贡献者" in svg.decode("utf-8")
           and http_raw(base + "/badge.svg", method="POST", body="{}")[0] == 405
           and http_raw(base + "/badge.svg", method="DELETE")[0] == 405
-          and http_raw(base + "/tappo-odds/badge.svg")[0] == 200
-          and http_raw(base + "/badge.svg/", method="HEAD")[0] == 200)
+          and http_raw(base + "/badge.svg/", method="HEAD")[0] == 200
+          and http_raw(f"http://127.0.0.1:{port}/tappo-odds/badge.svg")[0] == 200      # 带前缀的单份路径照常
+          and http_raw(base + "/tappo-odds/badge.svg")[0] == 404)                       # 双份前缀不再落回 GET 回 200
 
     # ============================ S. 快照工具（tools/community_snapshot.py） ============================
     import importlib.util

@@ -878,29 +878,30 @@ class Farmer:
     def chunk(self, cdp, seconds):
         """在一次轮询周期内以拟人速率攒一小批，返回本次增加的次数。
         节奏：每 0.7~1.4 秒攒 2~6 次，平均约 3.8 次/秒，相当于手速点击。
-        每一批都按剩余日限截断（攒够日限立刻收手），末次的歇息也钳在本轮剩余时间里"""
+        每一批都按剩余日限截断（攒够日限立刻收手），末次的歇息也钳在本轮剩余时间里；
+        返回值只算【返回时刻所在日子】攒的量：末批 eval 或末次 sleep 里跨了午夜，
+        昨天攒的量不会加回今天 farmed_since_move 停滞账"""
         import random
-        added = 0
-        end = time.time() + seconds
         added_today = {}               # 按天分账：跨午夜的小批各记各的日子
-        while time.time() < end:
-            self._roll_day()            # 每一小批都看一眼换日：跨午夜后新一天的量记不到昨天头上
+        end = time.time() + seconds
+        while True:
+            self._roll_day()           # 每小批开始前看一眼换日
+            if time.time() >= end:
+                break
             n = min(random.randint(2, 6), max(0, FARM_MAX_PER_DAY - self.farmed_today))
             if n <= 0:
-                break                   # 今天的日限攒满了
+                break                  # 今天的日限攒满了
             try:
                 cdp.eval(INCR_JS_TMPL % n)
             except Exception as e:
                 log(f"攒次数调用失败: {e}")
                 break
-            added += n
             self.farmed_today += n
             added_today[self.day] = added_today.get(self.day, 0) + n   # 记进【这一批所在的日子】
-            self.save_state()           # sleep 之前就落盘：sleep 中断/守护重启不丢这一轮的计数
+            self.save_state()          # sleep 之前就落盘：sleep 中断/守护重启不丢这一轮的计数
             time.sleep(min(random.uniform(0.7, 1.4), max(0.0, end - time.time())))
-        # 返回值只算【今天】攒的量：supervise 会把它加进 farmed_since_move 对当天的入账
-        # 对账，昨天攒的量混进来会把跨午夜当成假停滞。跨午夜时昨天那部分量仍记在
-        # farmed_today（已按 _roll_day 分账落盘），只是不进今天的停滞账
+            self._roll_day()           # sleep 里跨了午夜：日期当场翻页，下一批从新一天起算
+        self._roll_day()               # 返回监督前再核一次：末次休眠跨午夜时不拿旧日期对账
         return added_today.get(self.day, 0)
 
     def supervise(self, state, added):

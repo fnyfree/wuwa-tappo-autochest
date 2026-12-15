@@ -1,0 +1,42 @@
+# 离线测试门禁：6 套 Python 离线单测 + Node 服务端测试。
+# 严格排除 tests/test_scripts.py——它会向 Windows 注册真实的临时计划任务和注册表键，
+# CI 的 Linux 跑不了也不该跑。
+name: offline-tests
+
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: offline-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  tests:
+    # 必须 Windows：tests/test_report.py 会导入 tappo.py，它在非 Windows 上直接
+    # sys.exit（winreg）。干净检出还不得留下 __pycache__（会改变目录时间，
+    # test_server 的目录清单校验会失败）→ PYTHONDONTWRITEBYTECODE=1
+    runs-on: windows-latest
+    env:
+      PYTHONIOENCODING: utf-8
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Python 离线单测（6 套）
+        run: |
+          for f in test_cdp test_report test_odds test_images test_failure_policy test_server; do
+            echo "===== $f ====="
+            python "tests/$f.py"
+          done
+      - name: Node 服务端测试
+        run: node server/tappo-odds/test/run.js

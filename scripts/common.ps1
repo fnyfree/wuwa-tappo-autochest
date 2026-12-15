@@ -82,8 +82,15 @@ function Test-DaemonCommandLine {
         if ($name -eq $null) { return $false }
         if ($name -match '^python(w)?(\.exe)?$') { continue }
         if ($tok.StartsWith('-')) {
-            if ($tok -eq '-c' -or $tok -eq '-m') { return $false }
-            if ($tok -match '^-[WX]$') { $skipNext = $true }   # -X / -W take a value
+            # Case matters: -c / -m (and attached forms like -mpy_compile / -cprint(123))
+            # mean "run code / a module", never the daemon script. Combined short options
+            # ending in c/m (e.g. -Icprint(123), -Bm) also mean code/module. -X and -W take
+            # a VALUE (skip the next argument); lowercase -x is a valueless switch. Attached
+            # -X values (-Xtracemalloc) / -W values (-Wonce, -Wmodule) are consumed with
+            # their option, so the next token stays the script.
+            if ($tok -cmatch '^-[XW].+') { continue }   # -X/-W with ATTACHED value (-Xtracemalloc)
+            if ($tok -cmatch '^-[A-Za-z]*[cm]') { return $false }   # any option cluster with c/m
+            if ($tok -ceq '-X' -or $tok -ceq '-W') { $skipNext = $true }
             continue
         }
         return ($name -eq 'tappo_autochest.py')

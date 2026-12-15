@@ -33,15 +33,22 @@ function reply(code, obj, headers) {
     body: JSON.stringify(obj) };
 }
 
-// 存储的统一形状就是上面那四个方法。这里只包一层：编号一律当字符串，get 拿不到时统一成 null
+// 存储的统一形状就是上面那四个方法（另加两个新方法）。这里只包一层：编号一律当字符串，get 拿不到时统一成 null
 function makeStore(raw) {
   return {
     get: async (id) => (await raw.get(String(id))) || null,
     put: (doc) => raw.put(doc),
+    // 原子条件写：只有没有更新的一份时才落盘（同分允许覆盖，比如改 UID 记号）。
+    // 返回这一份有没有被采用——读-比-写的竞态窗口（TOCTOU：并发提交旧份晚到把新份
+    // 覆盖掉）在这里面消灭掉
+    putIfNewer: (doc, isNewerOrEqual) => raw.putIfNewer(doc, isNewerOrEqual),
     async remove(id) {
       return Number(await raw.remove(String(id))) || 0;
     },
     list: (skip, limit) => raw.list(skip, limit),
+    // 游标分页：按编号排好序，取编号【大于】after 的前 limit 条。无界 OFFSET 翻页在
+    // 并发删除时会漏行，游标不会
+    listAfter: (after, limit) => raw.listAfter(after, limit),
   };
 }
 
@@ -62,33 +69,55 @@ function pgStore(db) {
     return data;
   };
   const toDoc = (row) => (row ? Object.assign({ _id: row.contributor }, row.data, { received: row.received }) : null);
+  const dataOf = (doc) => {
+    const data = {};
+    for (const [key, value] of Object.entries(doc)) if (key !== '_id' && key !== 'received') data[key] = value;
+    return data;
+  };
   return makeStore({
     get: async (id) => toDoc(await run(from().select(COLUMNS).eq('contributor', id).maybeSingle())),
     put: async (doc) => {
-      const data = {};
-      for (const [key, value] of Object.entries(doc)) if (key !== '_id' && key !== 'received') data[key] = value;
-      await run(from().upsert({ contributor: doc._id, received: doc.received, data }, { onConflict: 'contributor' }));
+      await run(from().upsert({ contributor: doc._id, received: doc.received, data: dataOf(doc) },
+        { onConflict: 'contributor' }));
+    },
+    // 原子条件写在数据库里完成（tappo_upsert_latest，见 schema.sql）：SELECT ... FOR UPDATE
+    // 锁行后比较新旧再 UPSERT，返回这一份有没有被采用。比较口径和 rules.isNewerOrEqual
+    // 一致（同一天且箱数相同算不旧——允许改 UID 记号）
+    putIfNewer: async (doc, isNewerOrEqual) => {
+      const got = await run(db.rpc('tappo_upsert_latest',
+        { p_contributor: String(doc._id), p_received: doc.received, p_data: dataOf(doc) }));
+      return got === true;
     },
     remove: async (id) => ((await run(from().delete().eq('contributor', id).select('contributor'))) || []).length,
     list: async (skip, limit) =>
       ((await run(from().select(COLUMNS).order('contributor').range(skip, skip + limit - 1))) || []).map(toDoc),
+    listAfter: async (after, limit) =>
+      ((await run(from().select(COLUMNS).order('contributor').gt('contributor', String(after))
+        .range(0, limit - 1))) || []).map(toDoc),
   });
 }
 
 // 云开发里的实现（@cloudbase/node-sdk 4.x）。用到时才 require：本地测试不装这个依赖。
 // 云函数 V2 不自动下发密钥：SDK 自己从环境变量 TCB_ENV、CLOUDBASE_APIKEY 读环境 ID 和密钥（见 README）
+let _db = null;                       // 暖实例内复用：每次请求都新建 init().rdb() 客户端是
+                                     // 白付的连接开销（实例回收时自然释放）
 function openDb() {
+  if (_db) return _db;
   const cloud = require('@cloudbase/node-sdk');
-  return pgStore(cloud.init({ env: cloud.SYMBOL_CURRENT_ENV }).rdb());
+  _db = pgStore(cloud.init({ env: cloud.SYMBOL_CURRENT_ENV }).rdb());
+  return _db;
 }
 
-// 表里的行全部读出来 → 每个人最新的一份
+// 表里的行全部读出来 → 每个人最新的一份。按编号游标翻页（contributor > 上一页末尾）：
+// 无界 OFFSET 在并发删除时会漏行，游标每页都从确定的位置接着读
 async function latestOf(store) {
   const docs = [];
-  for (let skip = 0; ; skip += PAGE) {
-    const batch = await store.list(skip, PAGE);
+  let after = '';
+  for (;;) {
+    const batch = await store.listAfter(after, PAGE);
     docs.push(...batch);
     if (batch.length < PAGE) break;
+    after = batch[batch.length - 1]._id;      // 按编号排序：末尾就是下一页的游标
   }
   return rules.pickLatest(docs);
 }
@@ -104,24 +133,46 @@ async function totals(store, withMembers) {
 
 const BADGE_TTL_MS = 10 * 60 * 1000;      // 图片十分钟内不重画：引用它的人多，变的东西少，每次重画都要读一遍表
 
-// 图片的缓存只在活着的实例里（实例被回收就没了，下次再读表就是）
+// 图片的缓存只在活着的实例里（实例被回收就没了，下次再读表就是）。
+// inflight：缓存过期的一瞬间来了好几个请求时只读一次表（single-flight），
+// 其余的等同一次读表完成，不给数据库叠穿透。
+// invalidate()：写入成功后立即失效缓存——不然实时 JSON 配着十分钟前的旧 SVG，
+// 引用图片的人要等 TTL 到期才看到新数字
 function badgeKeeper(ttlMs = BADGE_TTL_MS) {
   let kept = null;
-  return async (store, now) => {
-    if (!kept || now - kept.at > ttlMs) {
-      kept = { at: now, body: badge.render(await totals(store, true), now) };
+  let inflight = null;
+  let gen = 0;                         // 版本号：invalidate 递增。在途的读只在版本号没变时
+                                       // 才允许回填缓存——旧读回填会把旧图锁 10 分钟
+  const draw = async (store, now) => {
+    let body;
+    if (kept && now - kept.at <= ttlMs) {
+      body = kept.body;
+    } else {
+      if (!inflight) {
+        const myGen = gen;
+        const p = (async () => {
+          const rendered = badge.render(await totals(store, true), now);
+          if (gen === myGen) kept = { at: now, body: rendered };   // 等待期间有人 invalidate 过：不回填
+          return rendered;
+        })().finally(() => { if (inflight === p) inflight = null; });
+        inflight = p;
+      }
+      body = await inflight;           // 直接拿局部变量：绝不回头读共享的 kept（那可能已被
+                                       // invalidate 置空，读它会 500）
     }
     return { statusCode: 200,
       headers: { 'Content-Type': 'image/svg+xml; charset=utf-8', 'Cache-Control': 'public, max-age=600' },
-      body: kept.body };
+      body };
   };
+  draw.invalidate = () => { gen++; kept = null; inflight = null; };   // 断开在途读：旧读完成也不回填
+  return draw;
 }
 const badgeOf = badgeKeeper();
 
 // 图片和 JSON 接口挂在同一个路径下：/tappo-odds 是 JSON，/tappo-odds/badge.svg 是图片。
 // 网关可能把触发路径的前缀剥掉，也可能原样传过来，这里两种都认
 function routeOf(req) {
-  return String(req.path || '').replace(/^\/+/, '').replace(/^tappo-odds/, '').replace(/^\/+/, '').replace(/\/+$/, '');
+  return String(req.path || '').replace(/^\/+/, '').replace(/^tappo-odds(?:\/|$)/, '').replace(/^\/+/, '').replace(/\/+$/, '');
 }
 
 function header(event, name) {
@@ -176,6 +227,11 @@ async function handle(event, store, now = Date.now(), context) {
   const req = requestOf(event, context);
   const method = req.method;
   const route = routeOf(req);
+  // 路由白名单：根（JSON 接口）和 badge.svg 之外一律标准 404——爬虫乱探的子路径
+  // （/tappo-odds/favicon.ico 之类，任何方法含 OPTIONS）不再落回 GET 触发一次全表扫描还回 200
+  if (route !== '' && route !== 'badge.svg') {
+    return reply(404, { ok: false, reason: '没有这个地址' });
+  }
   if (method === 'OPTIONS') return { statusCode: 204, headers: { Allow: 'GET, POST, DELETE, OPTIONS' } };
   if (route === 'badge.svg') {                         // 图片：只给 GET / HEAD，别的请求方法回 405
     if (method !== 'GET' && method !== 'HEAD') return reply(405, { ok: false, reason: '图片只接受 GET' }, { Allow: 'GET' });
@@ -184,7 +240,13 @@ async function handle(event, store, now = Date.now(), context) {
   // GET 和 POST 的回复都是 { ok, merged（汇总）, stored（仅 POST：这份数据有没有被采用） }
   const withMembers = header(req, 'x-tappo-members') === '1';
   if (method === 'GET' || method === 'HEAD') return reply(200, { ok: true, merged: await totals(store, withMembers) });
-  if (method === 'DELETE') return adminRemove(req, store);
+  if (method === 'DELETE') {
+    const removed = await adminRemove(req, store);
+    if (removed.statusCode === 200 && removed.body && JSON.parse(removed.body).removed > 0) {
+      badgeOf.invalidate();             // 数据删掉了：图片缓存立即失效
+    }
+    return removed;
+  }
   if (method !== 'POST') {
     return reply(405, { ok: false, reason: '只接受 GET 和 POST' }, { Allow: 'GET, POST' });
   }
@@ -201,14 +263,11 @@ async function handle(event, store, now = Date.now(), context) {
   const { clean, reason } = rules.checkExport(obj, now);
   if (!clean) return reply(400, { ok: false, reason });
 
-  const old = await store.get(clean.contributor);
-  let stored = true;
-  if (old && !rules.isNewerOrEqual(clean, old)) {
-    stored = false;                       // 这个人已经有一份更新的：这一份不计
-  } else {
-    const doc = Object.assign({ _id: clean.contributor }, clean, { received: rules.dayInBeijing(now) });
-    await store.put(doc);
-  }
+  // 原子条件写：读-比-写的窗口里再来一份并发提交也不会把新份覆盖掉（谁新谁留下，
+  // 同一天同样箱数算不旧——允许改 UID 记号）。旧份晚到只会拿到 stored=false
+  const doc = Object.assign({ _id: clean.contributor }, clean, { received: rules.dayInBeijing(now) });
+  const stored = await store.putIfNewer(doc, rules.isNewerOrEqual);
+  if (stored) badgeOf.invalidate();      // 数据变了：图片缓存立即失效，别让实时 JSON 配旧 SVG
   return reply(200, { ok: true, stored, merged: await totals(store, withMembers) });
 }
 

@@ -1312,6 +1312,32 @@ try:
     f2.save_state()
     f3 = t.Farmer()                          # 同日重启：计数读回来（日限不因重启翻倍）
     reloaded = f3.day == today and f3.farmed_today == 123
+    # 末批跨午夜：唯一一小批记在旧日，末次 sleep 里翻日 → 返回 0（昨天的量不进今天停滞账）
+    clock7 = Clock()
+    saved_time7, t.time = t.time, clock7
+    try:
+        f7 = t.Farmer()
+        f7.day = "2000-01-01"
+        f7.farmed_today = 8                      # 旧日只剩 2 次额度：唯一一批攒 2 攒满旧日
+        fc7 = FakeCDPFarm()
+        flips7 = {"calls": 0}
+
+        def roll_flip_last_sleep():
+            flips7["calls"] += 1
+            if flips7["calls"] == 3:             # 批后 sleep 的那次 roll：翻日
+                f7.day = today
+                f7.farmed_today = 0
+                f7.farmed_since_move = 0
+                return None
+            return None
+        f7._roll_day = roll_flip_last_sleep
+        clock7.now = 1000.0
+        added7 = f7.chunk(fc7, seconds=0.5)      # 一批（2 次）攒满旧日；sleep 后翻日即到时收工
+    finally:
+        t.time = saved_time7
+    last_batch_midnight = (f7.day == today and fc7.batches == [2] and added7 == 0
+                           and f7.farmed_today == 0)
+
     # chunk 在每小批【sleep 之前】就落盘：save 和 sleep 交错出现且都以 save 打头
     #（移除 chunk 内的 save_state 后，盘中读到的永远是 0，本断言必失败）
     f6 = t.Farmer()
@@ -1352,7 +1378,6 @@ try:
     f5.farmed_today = 9                      # 旧日只剩 1 次额度：第 1 小批被截成 2 攒满旧日
     fc5 = FakeCDPFarm()
     flipped = {"done": False, "calls": 0}
-    real_roll = f5._roll_day
 
     def roll_or_flip():
         flipped["calls"] += 1
@@ -1373,8 +1398,8 @@ finally:
 check("T48 Farmer：每一批都按剩余日限截断（只剩 2 次额度时那批正好攒 2、攒满后再调用一次不攒）；"
       "每小批检查换日（旧日的剩余额度不带到新一天）；当日计数在 sleep 前落盘、同日重启读回"
       "（日限不翻倍）、别的日子不要；跨天连 farmed_since_move 一起清（昨天的账不判今天的停滞）",
-      capped and reloaded and other_day and rolled and midnight and early_persist
-      and t.Farmer.STATE_KEY == "farm")
+      capped and reloaded and other_day and rolled and midnight and last_batch_midnight
+      and early_persist and t.Farmer.STATE_KEY == "farm")
 
 # ---- T50 双箱一批只刷一次战报（cycle 批末合并；open_one 单调默认仍刷） ----
 import report

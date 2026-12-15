@@ -18,6 +18,7 @@
 import argparse
 import json
 import os
+import re
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -54,28 +55,90 @@ def readme(merged, server, repo, when):
     return lines
 
 
+SVG_STAMP_RE = re.compile(r" · 更新于 \d{4}-\d{2}-\d{2} \d{2}:\d{2}")
+README_STAMP_RE = re.compile(r"取于 \d{4}-\d{2}-\d{2} \d{2}:\d{2}")
+
+
+def _strip_svg_stamp(text):
+    """badge.svg 里服务端每画一次就带上的「更新于」时刻：比对前剥掉——不然数字没变
+    也会因为时刻不同天天重写图片、天天空提交"""
+    return SVG_STAMP_RE.sub("", text if isinstance(text, str) else "")
+
+
+def _strip_readme_stamp(text):
+    """README 里「取于」的时刻同理"""
+    return README_STAMP_RE.sub("", text if isinstance(text, str) else "")
+
+
 def snapshot(out_dir, merged, server, repo, image, when):
-    """把三个文件写进 out_dir。数字和上一次一样就什么都不写。返回有没有写"""
+    """把三个文件写进 out_dir。三件产物都比过才什么都不写。返回有没有写。
+
+    比对全部剥掉时间戳后做【全文比对】（数字变了/内容损坏/缺文件/--repo 变了都逃不
+    过）：badge.svg 由服务器画出、带「更新于」时刻，README 带「取于」时刻——服务端
+    缓存十分钟、快照每天跑，就算数字没变取回的图也是新时刻，不剥掉会天天空提交。
+    数字没变时沿用磁盘上的 fetched_at 重写产物（时间戳不前移），提交历史安静"""
     out_dir = Path(out_dir)
     data = {"fetched_at": when, "server": server, "merged": merged}
-    old = None
+    totals_same = False
+    fetched_at = when
     try:
         old = json.loads((out_dir / "totals.json").read_text(encoding="utf-8"))
+        totals_same = (isinstance(old, dict)
+                       and {k: v for k, v in old.items() if k != "fetched_at"}
+                       == {k: v for k, v in data.items() if k != "fetched_at"})
+        if totals_same and isinstance(old.get("fetched_at"), str) and old["fetched_at"]:
+            fetched_at = old["fetched_at"]            # 数字没变：沿用旧的取回时刻，不前移
     except (OSError, ValueError, RecursionError):
-        old = None
-    if isinstance(old, dict) and {k: v for k, v in old.items() if k != "fetched_at"} == {
-            k: v for k, v in data.items() if k != "fetched_at"}:
+        totals_same = False
+    # 取回的图必须和【同一份 merged】对得上：两次 GET 之间有人提交，会让 JSON 和图
+    # 来自不同版本（0 箱的数字配 217 箱的图也写得进去）——对不上就拒收这张图
+    if not _svg_matches_merged(image, merged):
+        raise ValueError("取回的图片和汇总数字对不上（两次请求之间数据变了），这一轮不写快照")
+    svg_same = _strip_svg_stamp(_read_if_exists(out_dir / "badge.svg")) == _strip_svg_stamp(image)
+    readme_same = (_strip_readme_stamp(_read_if_exists(out_dir / "README.md"))
+                   == _strip_readme_stamp("\n".join(readme(merged, server, repo, fetched_at)) + "\n"))
+    if totals_same and svg_same and readme_same:
         return False
-    files = {"badge.svg": image,
-             "totals.json": json.dumps(data, ensure_ascii=False, indent=1) + "\n",
-             "README.md": "\n".join(readme(merged, server, repo, when)) + "\n"}
+    # 写盘的内容全部出自同一个 merged + fetched_at（同源）：数字变了用新时刻，没变沿用旧时刻
+    files = {"totals.json": json.dumps(dict(data, fetched_at=fetched_at), ensure_ascii=False, indent=1) + "\n",
+             "badge.svg": image,
+             "README.md": "\n".join(readme(merged, server, repo, fetched_at)) + "\n"}
+    if totals_same:
+        # 数字没变：totals.json 原样保留（含旧 fetched_at），只重写对不上的那件
+        files.pop("totals.json")
+        if svg_same:
+            files.pop("badge.svg")
+        if readme_same:
+            files.pop("README.md")
     out_dir.mkdir(parents=True, exist_ok=True)
-    for name, text in files.items():                  # 和别的数据文件一样：先写临时文件再替换
+    for name, text in files.items():                   # 和别的数据文件一样：先写临时文件再替换
         tmp = out_dir / (name + ".tmp")
-        with tmp.open("w", encoding="utf-8", newline="\n") as f:   # write_text(newline=) 要 3.10：3.8/3.9 用 open
+        with tmp.open("w", encoding="utf-8", newline="\n") as f:  # write_text(newline=) 要 3.10：3.8/3.9 用 open
             f.write(text)
         os.replace(tmp, out_dir / name)
     return True
+
+
+def _svg_matches_merged(svg, merged):
+    """取回的 badge.svg 和这份汇总是不是同一版本：图上标着「N 位贡献者 · M 箱认出内容」
+    （或「还没有人提交」），N/M 必须和 merged 一致（千分位逗号同服务端的 en-US 格式）。
+    对不上说明图片和 JSON 取自不同时刻——这张图不能写进快照"""
+    text = svg if isinstance(svg, str) else ""
+    total = int(merged.get("total") or 0)
+    contributors = int(merged.get("contributors") or 0)
+    if contributors == 0 and total == 0:
+        return "还没有人提交" in text
+    head = (f"{contributors:,} 位贡献者" if contributors else "") \
+        + (" · " if contributors else "") \
+        + (f"{total:,} 箱认出内容" if total else "")
+    return head in text
+
+
+def _read_if_exists(path):
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return None
 
 
 def main(argv):

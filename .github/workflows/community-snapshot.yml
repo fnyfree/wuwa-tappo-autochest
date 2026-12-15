@@ -13,6 +13,11 @@ on:
   schedule:
     - cron: "25 1 * * *"        # 每天 UTC 01:25 = 北京时间 09:25
 
+# 定时和手动触发撞在一起时排队（不取消对方）：两个快照同时 git push 会互相顶掉
+concurrency:
+  group: community-snapshot
+  cancel-in-progress: false
+
 permissions:
   contents: write               # 只有这一个工作流需要往仓库里提交
 
@@ -21,7 +26,12 @@ jobs:
     if: github.event_name == 'workflow_dispatch' || vars.TAPPO_SNAPSHOT == 'true'
     runs-on: ubuntu-latest
     steps:
+      # concurrency 排队等到的这次运行，默认检出的还是【触发时】的提交：排在前面的
+      # 运行已经 push 过新提交的话，基于旧提交的 push 会撞冲突。固定检出 main 的
+      # 最新提交，提交前不用再和远端对齐
       - uses: actions/checkout@v4
+        with:
+          ref: main
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
